@@ -143,7 +143,7 @@ Either way every `rootScope.managers` call is answered from
 ### Widget sandbox
 
 HTML widgets — messages whose media is `messageMediaWidget` (layer 233), a zlib stream of
-the widget's source — run on widget-sandbox v0.6.3, vendored in `src/vendor/widget-sandbox`
+the widget's source — run on widget-sandbox v0.6.5, vendored in `src/vendor/widget-sandbox`
 (its `UPSTREAM.md` lists tweb's own changes, with the measurements behind them). In every
 browser the engine runs **off the page's thread** (the `worker` transport): one engine
 worker per page runs every widget, each in a copy of a QuickJS VM (wasm) warmed once there
@@ -225,7 +225,7 @@ They have a sandbox of their own on the popup sandbox's panel and mock environme
 running app: Settings → Experimental → Widget Sandbox, `(await widgetSandbox()).show()`.
 It lists every fixture widget (`src/lib/widgetSandbox/fixtures/`, a copy of part of
 upstream's corpus, all of its attack corpus and its conformance set, and tweb's bench
-widgets) and shows the one picked
+widgets and two attacks of its own) and shows the one picked
 — or, in the **All in a row** view, every listed widget one after another, scrolled
 (filter first: each one starts). The engine (worker / inline / sab / frame), sab's
 renderer and the worker's suspension (JSPI / asyncify) and number of engine workers switch
@@ -589,6 +589,20 @@ const stream = await getStream({video, audio});
 
 For the standard call-tuned video/audio constraints (which already inject the selected device), build them with `getVideoConstraints()` / `getAudioConstraints()` from the same folder; otherwise pass your own constraints and `getStream` handles acquisition + device fallback.
 
+### Opus DRED in calls
+
+Calls carry Opus DRED (Deep REDundancy) as Telegram for iOS does, through frame transforms
+(`src/lib/calls/opusDred`; libopus 1.6.1 with DRED and its weights in `src/vendor/opus-dred`, built
+by `scripts/vendor-opus-dred/build.sh`). The browser's encoder knows nothing of DRED: the call's
+microphone sender re-encodes each of its packets with DRED (`dredSender.ts`), and each incoming
+audio receiver rebuilds lost packets from the DRED of the next one, playing them late in the packets
+that follow (`dredReceiver.ts` — a browser takes no packets from a transform but those it received).
+A voice chat's transforms run in `opusDred.worker.ts`, a conference's in its encryption worker, on
+the plaintext. So a transform goes on a call's audio sender and receivers where the e2e one does:
+before the first frame (`OpusDredCall.attachSend` / `attachReceive`), and a new place that creates
+an audio sender or receiver needs it too. The switches are the server's (`opusDredSettings.ts`);
+the call log has a line of what DRED did every 30 s.
+
 ### Object URLs (`blob:`)
 
 Shared blob URLs (thumbnails, avatars, backgrounds — anything minted by the
@@ -781,7 +795,8 @@ import {Message, Chat, User, InputPeer} from '@layer';
   `components/chat/outgoingGradientUnion`), `test:react:app` a reaction chosen in a
   message's menu flying to its place (`components/chat/reactionFlight`), `test:theme:app` a chat's
   theme picker (`components/chat/themeChooser`), `test:calls` the calls'
-  noise suppressor (`lib/calls/noiseSuppression`), `test:memory:app` what a long
+  noise suppressor (`lib/calls/noiseSuppression`) and Opus DRED (`lib/calls/opusDred`; its call
+  between two peer connections needs the machine's network interfaces), `test:memory:app` what a long
   session leaves in memory (caches, players, registries, the workers), `test:hot:app` (with `test:popups`, and
   `test:calls`, whose worklet runs the registry) the dev server's hot updates (`scripts/hot-*.mjs`,
   `@helpers/hotRegistry`, `@helpers/hotModule`). A change none
@@ -789,7 +804,7 @@ import {Message, Chat, User, InputPeer} from '@layer';
   ran, and what was skipped and why.
 - **Heavy runs wait their turn on a shared machine.** Every Playwright run and a
   full `vitest run` take their workers from one budget for the whole machine —
-  75% of the CPUs, shared by every checkout and worktree
+  90% of the CPUs, shared by every checkout and worktree
   (`scripts/test-queue.sh`) — so suites from parallel sessions run one after
   another instead of starving each other into timeouts. A run may print
   `[test-queue] … waits for its turn` and sit there: start suites in the
@@ -797,6 +812,14 @@ import {Message, Chat, User, InputPeer} from '@layer';
   `bash scripts/test-queue.sh`. A Playwright run narrowed to some files or
   tests gets at most 4 workers unless `--workers` says otherwise, so a few of
   them share the machine; vitest on a few files does not queue at all.
+  Such a small run may also start out of turn, beside the budget, while the
+  run at the head of the queue could not start anyway and the machine is
+  measured idle — CPUs and memory alike: a full run holds its workers for its
+  whole life, and most of it leaves them idle. The head still starts as soon as
+  the runs in the budget leave it room, beside the small ones
+  (`TWEB_TEST_QUEUE_BACKFILL=0` keeps a run in its turn).
+  Trying the queue itself out goes on a queue of its own
+  (`TWEB_TEST_QUEUE_DIR`), never on the machine's.
   The full run of a release build (`node build.js`) goes ahead of every
   waiting run, though never ahead of a running one
   (`TWEB_TEST_QUEUE_PRIORITY=1` — that build's alone, never set it for a
@@ -1032,7 +1055,7 @@ pnpm test:editor:e2e:full  # the same in Firefox and WebKit too (~4 min)
 pnpm test:a11y     # Axe matrix, keyboard interop, contrast, media editor, stories (~2 min)
 pnpm test:a11y:full  # the same, with the story sweep in all four themes (~4 min; always on CI)
 pnpm test:focus    # keyboard focus is VISIBLE — sandbox stories + the sign-in screens (~50 s)
-pnpm test:focus:app  # the same, for the signed-in client (needs PLAYWRIGHT_BASE_URL)
+pnpm test:focus:app  # the same, for the signed-in client (needs PLAYWRIGHT_BASE_URL of a test-DC preview; refuses any other)
 pnpm test:a11y:app   # Axe past the login screen (needs PLAYWRIGHT_BASE_URL)
 pnpm test:idle:app   # the profile sidebar goes idle once open, and slides in with its profile filled (needs PLAYWRIGHT_BASE_URL)
 pnpm test:peek:app   # holding a photo peeks at it: chat, rich message, shared media (needs PLAYWRIGHT_BASE_URL)
@@ -1041,7 +1064,7 @@ pnpm test:edit:app   # an edited message changes where it stands: its background
 pnpm test:react:app  # a reaction picked in a message's menu flies from where it was picked, up over it and down onto its sticker in the message (hidden till it lands), on the very box the sticker is drawn in, moved by the compositor and nothing left after; the reaction plays in its place only as it lands; a pick that takes it off and the reduced level fly nothing (in this tab only: the chat's sendReaction is replaced, nothing reaches Telegram; needs PLAYWRIGHT_BASE_URL)
 pnpm test:send:app   # a sent message flies out of the composer and lands on its bubble, on the very pixels it is drawn on, moved by the compositor (nothing of it restyled while it flies) while the list makes room smoothly; its custom emoji fly with it, drawn where they stand; a sticker or a GIF from the panel and the big emoji fly themselves, held still on the frame they were chosen at; nothing flies at the reduced level (sends to Saved Messages and deletes; needs PLAYWRIGHT_BASE_URL)
 pnpm test:theme:app  # a chat's theme picker previews a theme instead of the composer, Escape puts it back (needs PLAYWRIGHT_BASE_URL)
-pnpm test:calls      # the calls' noise suppressor: RNNoise in its AudioWorklet, in Chromium (~30 s)
+pnpm test:calls      # the calls' noise suppressor (RNNoise in its AudioWorklet) and Opus DRED on a call between two peer connections, in Chromium (~60 s)
 pnpm test:memory:app # a session played several times: no isolate's heap, DOM or renderer allocator keeps growing, idle lottie heaps go back (needs PLAYWRIGHT_BASE_URL of a --static preview; ~7 min)
 pnpm test:hot:app    # every module a signed-in boot loads, run again as a hot update does: no false reload (needs PLAYWRIGHT_BASE_URL)
 ```
@@ -1098,11 +1121,16 @@ painted and invisible. It waits for nothing by the clock: each stop runs the
 transitions it set off to their end and waits for the control to hold still.
 Findings come with cropped before/after screenshots, so judge them by eye
 rather than trusting the heuristic. The signed-in half needs
-an authorized preview:
+an authorized preview, and `test:focus:app` one of an account on the test
+servers (a master seed with `"isTest": 1`, see `scripts/start-preview.sh`): it
+opens every Settings screen and presses their rows, Privacy included, so on any
+other page it refuses before it walks anything:
 
 ```bash
+# test-seed.json: a master seed in tmp/ of an account on the test DCs; focus-test: an id no other account's preview had
+TWEB_MASTER_SEED=test-seed.json bash scripts/start-preview.sh --detach --id focus-test    # prints the URL, say http://localhost:9005
+PLAYWRIGHT_BASE_URL=http://localhost:9005 pnpm test:focus:app    # the URL it printed
 bash scripts/start-preview.sh --detach    # prints the URL, say http://localhost:9001
-PLAYWRIGHT_BASE_URL=http://localhost:9001 pnpm test:focus:app
 PLAYWRIGHT_BASE_URL=http://localhost:9001 pnpm test:a11y:app
 ```
 

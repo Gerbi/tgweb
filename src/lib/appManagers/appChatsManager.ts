@@ -12,12 +12,13 @@ import {MessagesSetChatAvailableReactions, ChannelAdminLogEvent, ChannelParticip
 import {AppManager} from '@appManagers/manager';
 import hasRights, {isSendRight} from '@appManagers/utils/chats/hasRights';
 import getParticipantPeerId from '@appManagers/utils/chats/getParticipantPeerId';
-import {isBannedParticipant} from '@appManagers/utils/chats/isBannedParticipant';
+import {isMemberParticipant} from '@appManagers/utils/chats/isBannedParticipant';
 import {AppStoragesManager} from '@appManagers/appStoragesManager';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
 import {randomLong} from '@helpers/random';
 import tsNow from '@helpers/tsNow';
 import getPeerActiveUsernames from '@appManagers/utils/peers/getPeerActiveUsernames';
+import EmojiStatusExpiry from '@appManagers/utils/peers/emojiStatusExpiry';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
 import getPeerId from '@appManagers/utils/peers/getPeerId';
 import {getUpdatesList} from '@lib/calls/helpers/groupCallUpdates';
@@ -92,6 +93,16 @@ export class AppChatsManager extends AppManager {
   // * the saves of a chat's allowed reactions sent and the newest one applied, see `setChatAvailableReactions`
   private reactionsSaves: {[chatId: ChatId]: {sent: number, applied: {reactions: number, limit: number, paid: number}, values: ChatAvailableReactionsOptions & {reactions?: ChatReactions}}} = {};
 
+  // * a status set for a time is not taken off by the server when it runs out
+  private emojiStatusExpiry = new EmojiStatusExpiry<ChatId>({
+    getServerTimeOffset: () => this.timeManager.getServerTimeOffset(),
+    // * the first difference is asked for once the offset kept on disk is in, and answered by the server's clock
+    isClockChecked: () => !this.apiUpdatesManager.isInitialSync(),
+    whenClockChecked: () => this.apiUpdatesManager.whenInitialSynced(),
+    listen: (event, callback) => this.rootScope.addEventListener(event, callback),
+    onExpire: (chatId) => this.onEmojiStatusExpired(chatId)
+  });
+
   protected after() {
     this.clear(true);
 
@@ -145,11 +156,13 @@ export class AppChatsManager extends AppManager {
 
           this.storage.delete(chatId);
           delete this.chats[chatId];
+          this.emojiStatusExpiry.untrack(chatId.toChatId());
           this.mirrorChat(chatId.toChatId());
         }
       }
     } else {
       this.chats = {};
+      this.emojiStatusExpiry.clear();
     }
 
     this.recommendations = {};
@@ -274,9 +287,7 @@ export class AppChatsManager extends AppManager {
       this.usernames[searchUsername] = chat.id;
     } */
 
-    if((chat as Chat.channel).emoji_status?._ === 'emojiStatusEmpty') {
-      delete (chat as Chat.channel).emoji_status;
-    }
+    this.emojiStatusExpiry.sync(chat.id, chat as Chat.channel);
 
     const peerId = chat.id.toPeerId(true);
     if(oldChat === undefined) {
@@ -350,6 +361,17 @@ export class AppChatsManager extends AppManager {
         communityId
       });
     }
+  }
+
+  private onEmojiStatusExpired(chatId: ChatId) {
+    const chat = this.chats[chatId] as Chat.channel;
+    if(!chat?.emoji_status) {
+      return;
+    }
+
+    delete chat.emoji_status;
+    this.onChatChanged(chat);
+    this.rootScope.dispatchEvent('peer_title_edit', {peerId: chatId.toPeerId(true)});
   }
 
   private mirrorChat(chat: Exclude<Chat, Chat.chatEmpty> | ChatId) {
@@ -1023,12 +1045,12 @@ export class AppChatsManager extends AppManager {
     this.appProfileManager.applyParticipantRank(id, peerId.toUserId(), rank);
   }
 
-  public editPhoto(id: ChatId, upload?: InputFile | ChatPhotoUpload) {
+  public editPhoto(id: ChatId, upload?: ChatPhotoUpload) {
     const inputChatPhoto: InputChatPhoto = upload ? {
       _: 'inputChatUploadedPhoto',
-      file: 'file' in upload ? upload.file : upload,
-      video: 'file' in upload ? upload.video : undefined,
-      video_start_ts: 'file' in upload ? upload.videoStartTs : undefined
+      file: upload.file,
+      video: upload.video,
+      video_start_ts: upload.videoStartTs
     } : {
       _: 'inputChatPhotoEmpty'
     };
@@ -1076,18 +1098,32 @@ export class AppChatsManager extends AppManager {
       });
     }
 
-    return promise.then(this.onChatUpdated.bind(this, id));
+    // * the title is already the one asked for (e.g. saved by an earlier try of a screen that failed halfway)
+    return promise.then(this.onChatUpdated.bind(this, id), (err: ApiError) => {
+      // * the title the server has already: as in tdesktop, both replies say so
+      if(err.type !== 'CHAT_NOT_MODIFIED' && err.type !== 'CHAT_TITLE_NOT_MODIFIED') {
+        throw err;
+      }
+    });
   }
 
   public editAbout(id: ChatId, about: string) {
     const peerId = id.toPeerId(true);
-    return this.apiManager.invokeApi('messages.editChatAbout', {
-      peer: this.appPeersManager.getInputPeerById(peerId),
-      about
-    }).then(() => {
+    const apply = () => {
       this.appProfileManager.modifyCachedFullChat(id, (chatFull) => {
         chatFull.about = about;
       });
+    };
+
+    return this.apiManager.invokeApi('messages.editChatAbout', {
+      peer: this.appPeersManager.getInputPeerById(peerId),
+      about
+    }).then(apply, (err: ApiError) => {
+      if(err.type !== 'CHAT_ABOUT_NOT_MODIFIED' && err.type !== 'CHAT_NOT_MODIFIED') {
+        throw err;
+      }
+
+      apply();
     });
   }
 
@@ -1137,9 +1173,7 @@ export class AppChatsManager extends AppManager {
     const rank = isObject(participant) ? (participant as ChannelParticipant.channelParticipant).rank : undefined;
     // * a member let off their restrictions stays one (desktop's applyEditBanned); one who was removed, or one
     // * the caller knew nothing of, is no member
-    const wasMember = isObject(participant) &&
-      participant._ !== 'channelParticipantLeft' &&
-      !isBannedParticipant(participant);
+    const wasMember = isObject(participant) && isMemberParticipant(participant as ChannelParticipant);
     let newParticipant: ChannelParticipant;
     if(Object.keys(bannedRights.pFlags).length) {
       newParticipant = {

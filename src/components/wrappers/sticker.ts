@@ -1,7 +1,7 @@
 import type LottiePlayer from '@lib/lottie/lottiePlayer';
 import type {ThumbCache} from '@lib/storages/thumbs';
 import type {MyDocument} from '@appManagers/appDocsManager';
-import IS_WEBP_SUPPORTED from '@environment/webpSupport';
+import IMAGE_MIME_TYPES_SUPPORTED from '@environment/imageMimeTypesSupport';
 import getPathFromBytes, {createSvgFromBytes} from '@helpers/bytes/getPathFromBytes';
 import deferredPromise from '@helpers/cancellablePromise';
 import computeLockColor from '@helpers/computeLockColor';
@@ -340,7 +340,7 @@ export default async function wrapSticker({doc, div, middleware, loadStickerMidd
           });
         };
 
-        if((IS_WEBP_SUPPORTED || doc.pFlags.stickerThumbConverted || cacheContext.url)/*  && false */) {
+        if((IMAGE_MIME_TYPES_SUPPORTED.has('image/webp') || doc.pFlags.stickerThumbConverted || cacheContext.url)/*  && false */) {
           haveThumbCached = true;
           r();
         } else {
@@ -432,7 +432,11 @@ export default async function wrapSticker({doc, div, middleware, loadStickerMidd
       }
 
       const animation = await lottieLoader.loadAnimationWorker({
-        container: (div as HTMLElement[])[0],
+        // * A renderer's synced player (one that lives as long as `loadStickerMiddleware`, not as the emoji that asked)
+        // * is shared by every emoji of its name and size and draws for the renderers, never into an emoji: it gets a
+        // * container of its own. The first emoji's would keep the text it stood in, and the message list with it, for
+        // * as long as the emoji is shown anywhere else
+        container: loadStickerMiddleware ? document.createElement('div') : (div as HTMLElement[])[0],
         loop,
         autoplay: play,
         animationData: blob,

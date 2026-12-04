@@ -36,7 +36,10 @@ export function getActualRectForCustomRect(parentRect: DOMRect, rect: CustomDOMR
   };
 }
 
-export function computeMaxDistToMargin(e: MouseEvent, parentRect: DOMRect, rects: CustomDOMRect []) {
+// * where a press is: a mouse event's place, or one made up for a press that has none (a click from the keyboard)
+export type PressPoint = Pick<MouseEvent, 'clientX' | 'clientY'>;
+
+export function computeMaxDistToMargin(e: PressPoint, parentRect: DOMRect, rects: CustomDOMRect []) {
   const actualRects = rects.map((rect) => getActualRectForCustomRect(parentRect, rect));
 
   return Math.max(...actualRects.map((rect) => Math.max(
@@ -45,6 +48,19 @@ export function computeMaxDistToMargin(e: MouseEvent, parentRect: DOMRect, rects
     Math.hypot(e.clientX - (rect.left + rect.width), e.clientY - rect.top),
     Math.hypot(e.clientX - (rect.left + rect.width), e.clientY - (rect.top + rect.height))
   )));;
+}
+
+/**
+ * How far the farthest corner of a `width` × `height` box is from the point `x`, `y` in it: the radius a reveal
+ * growing from that point needs to cover the whole box
+ */
+export function farthestCornerDistance(x: number, y: number, width: number, height: number) {
+  return Math.max(
+    Math.hypot(x, y),
+    Math.hypot(width - x, y),
+    Math.hypot(x, height - y),
+    Math.hypot(width - x, height - y)
+  );
 }
 
 // * the worker's dust (`dust`) gathers into the letters on the way, which takes longer than the classic reveal of the

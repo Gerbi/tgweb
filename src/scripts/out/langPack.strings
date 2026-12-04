@@ -1539,6 +1539,7 @@
 "Wallet.Error.TooFresh" = "You will be able to complete this action in %s.";
 "Wallet.Send.NetworkFee" = "Network fee:";
 "Wallet.Send.UnlinkedWallet" = "Unlinked wallet";
+"Wallet.Send.DepositFunds" = "Deposit funds >";
 "Wallet.Recipient.InvalidAddress" = "The pasted text is not a valid TON address.";
 "Wallet.Recipient.InvalidAddressText" = "This wallet address is invalid.\nCheck it or try another address.";
 "Wallet.Transfer.PendingTitle" = "Transfer Pending";
@@ -3655,6 +3656,7 @@
 "Rename" = "Rename";
 "BusinessLinkNewTitle" = "New Link";
 "BusinessLinkEditTitle" = "Edit Link";
+"BusinessLinkInvalid" = "Invalid link to chat";
 "BusinessLinksIntro" = "Add a message that will be entered in the message field for anyone who starts a chat with you using the link:";
 "BusinessLinksEnter" = "Add Preset Message";
 "BusinessLinksRenameTitle" = "Link Name";
@@ -4228,7 +4230,6 @@
 "WalletContinue" = "Continue";
 "WalletBalanceAmount" = "Balance: %1$s";
 "WalletInsufficientFunds" = "Insufficient Funds.";
-"WalletDepositFunds" = "Deposit funds";
 "WalletUserWallet" = "%1$s's wallet";
 "WalletAddressLinkedToUser" = "This TON Blockchain address is linked to **%1$s** on Telegram.";
 "WalletPaste" = "Paste";
@@ -4527,6 +4528,8 @@
 "ConferenceCall.Invite.Title" = "Add People";
 "ConferenceCall.Invite.Button" = "Call";
 "ConferenceCall.Invite.ViaLink" = "Invite via Link";
+"ConferenceCall.Invite.Limit" = "This is currently the maximum allowed number of participants.";
+"ConferenceCall.Invite.NotConnected" = "You can add more people once you're connected.";
 "ConferenceCall.Invite.Done" = "You're calling **%1$@** to join.";
 "ConferenceCall.Invite.DoneMany_one" = "You're calling **%d person** to join.";
 "ConferenceCall.Invite.DoneMany_other" = "You're calling **%d people** to join.";
@@ -4540,8 +4543,12 @@
 "ConferenceCall.Invite.KickedMany_one" = "**%d person** was removed from the call.";
 "ConferenceCall.Invite.KickedMany_other" = "**%d people** were removed from the call.";
 "ConferenceEncrypted" = "End-to-End Encrypted";
+"ConferenceEncryptedShort" = "Encrypted";
 "ConferenceEncryptedSyncing" = "End-to-End Encrypted";
 "ConferenceEncryptedInfo" = "These four emojis represent the call's encryption key. They must match for all participants and change when someone joins or leaves.";
+"Call.EncryptedAlertTitle" = "This call is end-to-end encrypted";
+"Call.EncryptedAlertText" = "If the emoji on %1$@'s screen are the same, this call is 100% secure.";
+"Call.EncryptionKeyTooltip" = "Encryption key of this call";
 "ConferenceCall.New" = "New Group Call";
 "ConferenceCall.Create.Title" = "Start an encrypted group call?";
 "ConferenceCall.Create.Text" = "You will join muted. You can invite people after the conference starts.";
@@ -5030,6 +5037,10 @@
 "VoiceChat.Status.WantsSpeak" = "wants to speak";
 "VoiceChat.Status.Muted" = "muted";
 "VoiceChat.Status.You" = "This is you";
+"VoiceChat.Status.Calling" = "calling...";
+"VoiceChat.Status.Invited" = "invited";
+"VoiceChat.StopCalling" = "Stop calling";
+"VoiceChat.DiscardInvite" = "Discard invite";
 "VoiceChat.Video.Stream.More" = "more";
 "AccDescr.ResumeRecording" = "Resume recording";
 "AccDescr.SkipToConversation" = "Skip to conversation";
@@ -5117,6 +5128,11 @@
 "VoiceChat.TitleChanged.Channel" = "Live stream title changed to **%1$@**";
 "VoipGroupInviteMember" = "Invite Members";
 "VoiceChat.Invite.Button" = "Invite";
+"VoiceChat.Invite.Members" = "Group members";
+"VoiceChat.Invite.SearchResults" = "Search results";
+"VoiceChat.Invite.AddToGroup.One" = "%1$@ isn't a member of «%2$@». Add them to the group?";
+"VoiceChat.Invite.AddToGroup.Some" = "Some of those users aren't members of «%1$@». Add them to the group?";
+"VoiceChat.Invite.AddToGroup.All" = "Those users aren't members of «%1$@». Add them to the group?";
 "VoipGroupInvitedUser" = "You invited **%1$@** to the video chat.";
 "VoiceChat.Invite.DoneMany_one" = "You invited **%d participant** to the video chat.";
 "VoiceChat.Invite.DoneMany_other" = "You invited **%d participants** to the video chat.";
@@ -5137,6 +5153,9 @@
 "CallSettings.MicrophoneVolume" = "Microphone volume";
 "CallSettings.NoiseSuppression" = "Noise suppression";
 "CallSettings.ShareInviteLink" = "Share Invite Link";
+"VoiceChat.InviteLink.CanSpeak" = "Users with this link can speak";
+"VoiceChat.InviteLink.CopySpeakerLink" = "Copy Speaker Link";
+"VoiceChat.InviteLink.CopyListenerLink" = "Copy Listener Link";
 "CallSettings.EndVideoChat" = "End Video Chat";
 "CallSettings.EndCall" = "End Call";
 "CallSettings.DeviceDefault" = "Default";
@@ -6161,6 +6180,8 @@
 "Experimental.Pfs.Subtitle" = "Temporary encryption keys, replaced every 24 hours";
 "Experimental.TestServer" = "Test Server";
 "Experimental.TestServer.Subtitle" = "Telegram's test servers, with accounts of their own. In this tab only";
+"Experimental.OpusDred" = "Lost Speech Recovery";
+"Experimental.OpusDred.Subtitle" = "Calls carry what lets speech a bad network lost be rebuilt (Opus DRED)";
 "Experimental.Engine" = "Engine";
 "Experimental.SharedWorker" = "Shared Connection";
 "Experimental.SharedWorker.Subtitle" = "All tabs share one connection and one cache";

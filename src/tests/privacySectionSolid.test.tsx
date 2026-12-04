@@ -26,6 +26,7 @@ vi.mock('@components/rowTsx', () => {
 });
 vi.mock('@components/solidJsTabs', () => ({AppAddMembersTab: class AppAddMembersTab {}}));
 vi.mock('@components/toast', () => ({hideToast: vi.fn(), toastNew: vi.fn()}));
+vi.mock('@components/toastError', () => ({default: vi.fn()}));
 const phoneScreen = vi.hoisted(() => ({tab: undefined as any}));
 vi.mock('@components/solidJsTabs/superTabProvider', () => ({useSuperTab: () => [phoneScreen.tab]}));
 vi.mock('@components/solidJsTabs/promiseCollector', () => ({usePromiseCollector: () => ({collect: () => {}})}));
@@ -39,12 +40,8 @@ vi.mock('@lib/rootScope', () => ({
     premium: false
   }
 }));
-vi.mock('@lib/langPack', () => {
-  const i18n = (key: string) => {
-    const element = document.createElement('span');
-    element.textContent = key;
-    return element;
-  };
+vi.mock('@lib/langPack', async() => {
+  const {textSpan: i18n} = await import('@/tests/helpers/domMocks');
 
   return {
     _i18n: (element: HTMLElement, key: string) => element.replaceChildren(i18n(key)),
@@ -57,6 +54,8 @@ vi.mock('@lib/langPack', () => {
 import {InputPrivacyRule, PrivacyRule} from '@layer';
 import PrivacyType from '@appManagers/utils/privacy/privacyType';
 import PrivacySection from '@components/privacySection';
+import toastError from '@components/toastError';
+import {startAccountSwitch} from '@/tests/helpers/accountSwitch';
 import EventListenerBase from '@helpers/eventListenerBase';
 import ListenerSetter from '@helpers/listenerSetter';
 import {getMiddleware, MiddlewareHelper} from '@helpers/middleware';
@@ -146,6 +145,7 @@ describe('PrivacySection saving', () => {
 
   beforeEach(() => {
     setPrivacy.mockReset();
+    (toastError as Mock).mockClear();
     (rootScope.managers.appUsersManager.getUserInput as Mock).mockImplementation(inputUser);
   });
 
@@ -230,6 +230,26 @@ describe('PrivacySection saving', () => {
       {_: 'inputPrivacyValueAllowUsers', users: [inputUser(1), inputUser(2)] as any},
       {_: 'inputPrivacyValueAllowPremium'}
     ]));
+  });
+
+  it('says so when the server refuses the change the screen saves on its way out', async() => {
+    const refusal = {type: 'PRIVACY_TOO_LONG'};
+    setPrivacy.mockRejectedValue(refusal);
+    const screen = await open(rules);
+    screen.choose(PrivacyType.Nobody);
+    await screen.close();
+
+    expect(toastError).toHaveBeenCalledWith(refusal, expect.any(String));
+  });
+
+  it('says nothing of a refusal that comes while the tab is leaving for another account', async() => {
+    setPrivacy.mockRejectedValue({type: 'PRIVACY_TOO_LONG'});
+    const screen = await open(rules);
+    screen.choose(PrivacyType.Nobody);
+    startAccountSwitch();
+    await screen.close();
+
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it('lets "Everybody" cover "Premium users"', async() => {

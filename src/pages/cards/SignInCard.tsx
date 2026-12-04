@@ -11,13 +11,10 @@ import cancelEvent from '@helpers/dom/cancelEvent';
 import focusWhenSettled from '@helpers/dom/focusWhenSettled';
 import placeCaretAtEnd from '@helpers/dom/placeCaretAtEnd';
 import replaceContent from '@helpers/dom/replaceContent';
-import formatDuration from '@helpers/formatDuration';
 import {HelpCountry, HelpCountryCode} from '@layer';
-import {getFloodWaitTime} from '@appManagers/utils/getFloodWaitTime';
 import I18n, {i18n} from '@lib/langPack';
 import AccountController from '@lib/accounts/accountController';
 import commonStateStorage from '@lib/commonStateStorage';
-import {wrapFormattedDuration} from '@components/wrappers/wrapDuration';
 import {TrueDcId} from '@types';
 
 import AuthCard from '@/pages/AuthCard';
@@ -25,6 +22,7 @@ import AuthCardError from '@/pages/AuthCardError';
 import {CardSpec, useAuthFlow} from '@/pages/authFlow';
 import {continueLogin} from '@/pages/continueLogin';
 import styles from '@/pages/authFlow.module.scss';
+import tooManyAttempts from '@/pages/tooManyAttempts';
 import {preloadTrackingMonkey} from '@components/monkeys/tracking';
 
 if(import.meta.hot) import.meta.hot.accept();
@@ -145,10 +143,10 @@ export default function SignInCard(_props: {spec: Spec}) {
           break;
         default: {
           console.error('auth.sendCode error:', err);
-          const floodWait = getFloodWaitTime(err);
-          if(floodWait.hasWaitTime) {
+          const floodError = tooManyAttempts(err);
+          if(floodError) {
             telInputField.setError();
-            setFloodError(i18n('Login.Code.TooManyAttempts', [wrapFormattedDuration(formatDuration(floodWait.waitTime))]));
+            setFloodError(floodError);
             setNextContent(i18n('Login.Next'));
           } else {
             setNextContent(err.type);
@@ -224,7 +222,10 @@ export default function SignInCard(_props: {spec: Spec}) {
     managers.appStateManager.pushToState('authState', {_: 'authStateSignIn'});
 
     if(!IS_TOUCH_SUPPORTED) {
-      cancelFocus = focusWhenSettled(telEl, () => !cancelled);
+      // the country's code may be in the field before the card has settled (the
+      // connection is warm when it comes from the QR card): the caret goes after it
+      // — `focus()` would put it before
+      cancelFocus = focusWhenSettled(telEl, () => !cancelled, () => placeCaretAtEnd(telEl));
     }
 
     tryAgain();

@@ -24,7 +24,7 @@ import {attachClickEvent} from '@helpers/dom/clickEvent';
 import ensureButtonSemantics from '@helpers/dom/ensureButtonSemantics';
 import createMiddleware from '@helpers/solid/createMiddleware';
 import classNames from '@helpers/string/classNames';
-import tsNow from '@helpers/tsNow';
+import {getServerTime} from '@stores/serverTime';
 import {StoryItem} from '@layer';
 import type {StoryInteraction, StoryInteractionsList} from '@appManagers/appStoriesManager';
 import apiManagerProxy from '@lib/apiManagerProxy';
@@ -141,7 +141,7 @@ function StoryViewers(props: StoryViewersPopupOptions & {
   const views = () => story().views;
   // * an account without Premium has the viewers of its stories for a day past their end, and then the
   // * reactions alone (Android)
-  const viewsExpired = createMemo(() => isUser && !premium() && tsNow(true) > story().expire_date + props.expirePeriod);
+  const viewsExpired = createMemo(() => isUser && !premium() && getServerTime() > story().expire_date + props.expirePeriod);
   const reactionsOnly = () => viewsExpired() && !!views()?.reactions_count;
   const canFilter = () => isUser && !viewsExpired() && (views()?.views_count ?? 0) >= MIN_VIEWS_TO_FILTER;
   // * contacts are told apart in a story everyone sees: another one is seen by contacts at most

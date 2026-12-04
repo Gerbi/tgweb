@@ -148,6 +148,8 @@ export default class DialogsStorage extends AppManager {
     this.rootScope.addEventListener('filter_order', () => {
       const dialogs = this.getCachedDialogs(false);
       // const indexKeys: ReturnType<DialogsStorage['getDialogIndexKey']>[] = [];
+      // * the server's count of All chats and the archive is not in the lists that are rebuilt
+      const counts = Array.from(REAL_FOLDERS, (folderId) => [folderId, this.folders[folderId]?.count ?? null] as const);
       for(const filterId in this.folders) {
         if(!this.isVirtualFilter(+filterId)) {
           delete this.folders[filterId];
@@ -163,6 +165,10 @@ export default class DialogsStorage extends AppManager {
         // }
 
         this.processDialogForFilters(dialog);
+      }
+
+      for(const [folderId, count] of counts) {
+        if(count !== null) this.getFolder(folderId).count = count;
       }
     });
 
@@ -190,6 +196,17 @@ export default class DialogsStorage extends AppManager {
       const dialog = this.getDialogOnly(peerId);
       if(dialog && !this.canSaveDialog(peerId, dialog)) {
         this.dropDialogOnDeletion(peerId);
+      }
+    });
+
+    // * a dialog is saved again only when the server sends it, not when a new message moves it up: a group renamed since,
+    // * or a user's new name or username, would be found by the old words for the rest of the session
+    this.rootScope.addEventListener('peer_title_edit', ({peerId, threadId}) => {
+      const dialog = !threadId && this.getDialogOnly(peerId);
+      if(dialog && !dialog.migratedTo) {
+        this.indexDialogPeer(peerId);
+        // * the chats the last query found are looked up again: the same query asked once more finds it by its new words
+        this.cachedResults.query = '';
       }
     });
 
@@ -286,9 +303,18 @@ export default class DialogsStorage extends AppManager {
     const peerId = this.appUsersManager.getSelf().id.toPeerId(false);
     const dialog = this.getDialogOnly(peerId);
     if(dialog) {
-      const peerText = this.appPeersManager.getPeerSearchText(peerId);
-      this.dialogsIndex.indexObject(peerId, peerText);
+      this.indexDialogPeer(peerId);
     }
+  }
+
+  // * the chat list's search finds a chat by what its peer is called now
+  private indexDialogPeer(peerId: PeerId) {
+    this.dialogsIndex.indexObject(peerId, this.appPeersManager.getPeerSearchText(peerId));
+  }
+
+  // * the forum's search finds a topic by its title
+  private indexForumTopic(peerId: PeerId, topicId: number, title: string) {
+    this.getForumTopicsCache(peerId).index.indexObject(topicId, title);
   }
 
   private setDialogsFromState(dialogs: Dialog[]) {
@@ -490,7 +516,7 @@ export default class DialogsStorage extends AppManager {
     if(filter) {
       isPinned = filter.pinnedPeerIds.indexOf(peerId) !== -1;
     } else {
-      isPinned = !!this.getDialogOnly(peerId).pFlags.pinned;
+      isPinned = !!this.getDialogOnly(peerId)?.pFlags.pinned;
     }
 
     return isPinned;
@@ -1424,8 +1450,10 @@ export default class DialogsStorage extends AppManager {
    */
   public dropDialogOnDeletion(peerId: PeerId, topicOrSavedId?: number) {
     this.dropDialogWithEvent(peerId, topicOrSavedId);
+    // * the chat itself goes only with its dialog, not with a topic or a chat of Saved Messages
+    const isChatGone = topicOrSavedId === undefined;
     // the chat's widgets keep nothing more; a topic's or a saved dialog's go with their messages (deleteWidgetStorageOf)
-    if(topicOrSavedId === undefined) {
+    if(isChatGone) {
       this.appWidgetsManager.deletePeerWidgetStorage(peerId);
     }
 
@@ -1439,7 +1467,11 @@ export default class DialogsStorage extends AppManager {
       }
     }
 
-    this.rootScope.dispatchEvent('peer_deleted', peerId);
+    // * a topic, or a chat of Saved Messages, going takes neither the forum nor Saved Messages out of the recent search
+    // * and the recently closed chats (appUsersManager)
+    if(isChatGone) {
+      this.rootScope.dispatchEvent('peer_deleted', peerId);
+    }
   }
 
   public applyDialogs(
@@ -1526,6 +1558,13 @@ export default class DialogsStorage extends AppManager {
         }
       } else {
         this.dropDialogWithEvent(peerId, dialogKey);
+
+        // * the chat has no message: the new ones that waited for it, asked for before this answer was, are gone,
+        // * and replayed they would wait for it again and it would be asked for again, for ever. One that came
+        // * after has asked for the chat again: a newer answer is yet to come, and decides then
+        if(isDialog && !this.appMessagesManager.isReloadingConversation(peerId)) {
+          delete this.appMessagesManager.newUpdatesAfterReloadToHandle[this.appMessagesManager.getUpdateAfterReloadKey(peerId)];
+        }
       }
 
       const key = this.appMessagesManager.getUpdateAfterReloadKey(peerId, dialogKey);
@@ -1726,11 +1765,9 @@ export default class DialogsStorage extends AppManager {
     }
 
     if(isTopic) {
-      const cache = this.getForumTopicsCache(peerId);
-      cache.index.indexObject(topicId, dialog.title);
+      this.indexForumTopic(peerId, topicId, dialog.title);
     } else if(_isDialog && !dialog.migratedTo) {
-      const peerText = this.appPeersManager.getPeerSearchText(peerId);
-      this.dialogsIndex.indexObject(peerId, peerText);
+      this.indexDialogPeer(peerId);
     }
 
     const wasDialogBefore = this.getAnyDialog(peerId, topicId);
@@ -1870,7 +1907,7 @@ export default class DialogsStorage extends AppManager {
         this.rootScope.dispatchEvent('history_reply_markup', {peerId});
       }
 
-      if(historyStorage.originalInsertSlice) {
+      if(historyStorage.awaitsChannelJoined) {
         this.appMessagesManager.insertChannelJoinedService(peerId, historyStorage, historyStorage.history.slice);
       }
     } else if(_isDialog && !wasDialogBefore) {
@@ -1929,6 +1966,16 @@ export default class DialogsStorage extends AppManager {
 
     if(isIconChanged) {
       this.rootScope.dispatchEvent('avatar_update', {peerId, threadId});
+    }
+
+    // * the forum's search finds a topic by the title it has now: saveDialog indexes a topic it saves, but an edit
+    // * changes the title in place (applyForumTopicEdit), and with every topic loaded the search asks nobody else
+    if(isTitleChanged) {
+      this.indexForumTopic(peerId, threadId, topic.title);
+      // * and the forum's last search is looked up again: the same query asked once more finds it by its new title
+      if(this.cachedResults.folderId === this.getFilterIdForForum(topic)) {
+        this.cachedResults.query = '';
+      }
     }
 
     if(isChanged) {

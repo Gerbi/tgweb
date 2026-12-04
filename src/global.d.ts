@@ -101,15 +101,21 @@ declare global {
     scroll(): void;
   }
 
+  interface NavigationResult {
+    committed: Promise<NavigationEntry>;
+    finished: Promise<NavigationEntry>;
+  }
+
   interface Navigation {
     entries(): NavigationEntry[];
     currentEntry: NavigationEntry;
-    navigate(url: string | URL, options: NavigationOptions): void;
+    canGoBack: boolean;
+    navigate(url: string | URL, options: NavigationOptions): NavigationResult;
     traverseTo(key: string): void;
     updateCurrentEntry(options: NavigationEntryOptions): void;
     addEventListener(type: 'navigate', listener: (event: NavigationEvent) => void): void;
     removeEventListener(type: 'navigate', listener: (event: NavigationEvent) => void): void;
-    back(): void;
+    back(): NavigationResult;
   }
 
   const navigation: Navigation;
@@ -187,6 +193,7 @@ declare global {
     | 'TMP_PASSWORD_INVALID'
     | 'PASSWORD_HASH_INVALID'
     | 'SRP_ID_INVALID'
+    | 'SRP_PASSWORD_CHANGED'
     | 'CHANNEL_PRIVATE'
     | 'VOICE_MESSAGES_FORBIDDEN'
     | 'PHOTO_INVALID_DIMENSIONS'
@@ -229,6 +236,8 @@ declare global {
     | 'USER_PRIVACY_RESTRICTED'
     | 'REACTION_INVALID'
     | 'CHAT_NOT_MODIFIED'
+    | 'CHAT_ABOUT_NOT_MODIFIED'
+    | 'CHAT_TITLE_NOT_MODIFIED'
     | 'REACTIONS_TOO_MANY'
     | 'LIMIT_PER_POST_INVALID'
     | 'INVITE_HASH_EXPIRED'
@@ -252,6 +261,7 @@ declare global {
     | `CALL_MIGRATE_${number}`
     | 'MSG_WAIT_FAILED'
     | 'MSG_WAIT_TIMEOUT'
+    | 'ENCRYPTED_MESSAGE_INVALID'
     | 'SAVED_DIALOGS_UNSUPPORTED'
     | 'YOUR_PRIVACY_RESTRICTED'
     | 'INVITE_REQUEST_SENT'

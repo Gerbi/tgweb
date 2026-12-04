@@ -3,6 +3,7 @@ import {test} from './workerContext';
 import {parseColor} from './popupSandbox.helpers';
 import e2ePort from './ports';
 import type widgetSandboxApi from '../src/lib/widgetSandbox/debug';
+import {pngHeader} from '../src/tests/fixtures/png';
 
 type WidgetSandboxApi = typeof widgetSandboxApi;
 
@@ -26,7 +27,7 @@ declare global {
   }
 }
 
-// HTML widgets (messageMediaWidget) in the widget sandbox, `?widgets=1`: widget-sandbox v0.6.3's engine, validator and
+// HTML widgets (messageMediaWidget) in the widget sandbox, `?widgets=1`: widget-sandbox v0.6.5's engine, validator and
 // renderer, fed from the fixtures (its corpus, its attack corpus and its conformance set) — no account, no server. What
 // users get in every engine is the `worker` transport: every widget's QuickJS in the page's engine worker, each in a
 // copy of an engine warmed once, drawing on a shadow root in the page, whose layout queries the widget's code waits for
@@ -172,9 +173,13 @@ async function enterBubble(page: Page, source: {fixture?: string, html?: string}
     };
     await new Promise((resolve) => setTimeout(resolve, 1000));
     const later = {height: attachment.offsetHeight, width: host?.offsetWidth ?? 0};
+    // what the widget reports at the end, after it moved from its staged copy into the bubble
+    const laterText = host?.shadowRoot.querySelector('#out')?.textContent ?? '';
+    const color = (id: string) => { const el = host?.shadowRoot.querySelector(id); return el ? getComputedStyle(el).color : ''; };
+    const colors = {p: color('#p'), own: color('#own')};
     dispose();
     container.remove();
-    return {atEntry, later};
+    return {atEntry, later, laterText, colors};
   }, source);
 }
 
@@ -233,7 +238,7 @@ test('a layout query is answered by the page while the widget\'s code waits, syn
  * wide; resolves with what it has logged once that is `count` lines (or after 10 s). What it logs later is in
  * `widgetLogs`, its shadow root's host is `#e2e-widget .widget-shadow`.
  */
-async function runWidget(page: Page, html: string, count: number, position = 'left:0;top:0', options: {bubbleGestures?: boolean} = {}) {
+async function runWidget(page: Page, html: string, count: number, position = 'left:0;top:0', options: {bubbleGestures?: boolean, isProtected?: boolean} = {}) {
   await page.evaluate(async({html, position, options}) => {
     const {loadWidgetRuntime} = await window.e2eImport('/src/lib/widgetSandbox/runtime.ts');
     const runtime = await loadWidgetRuntime();
@@ -245,9 +250,11 @@ async function runWidget(page: Page, html: string, count: number, position = 'le
     const host = runtime.createHost(container, html, {
       theme: {colorScheme: 'light'}, renderer: 'shadow', transport: 'worker', engine: await runtime.prepare('worker'), visible: true,
       onLog: (_level: string, text: string) => lines.push(text),
+      onDead: (text: string) => (window as any).__e2eDead = text,
       ...options
     });
     // what the page dispatched of the widget's animation events, listened for by the widget or not
+    (window as any).__e2eHost = host;
     const seen: string[] = (window as any).__e2eAnimationEvents = [];
     host.element.shadowRoot.addEventListener('animationend', (e: AnimationEvent) => seen.push(e.animationName), true);
   }, {html, position, options});
@@ -1090,6 +1097,69 @@ test('markup that runs a hand-made renderer out of memory or time is laid out at
   await nextFrame();
 });
 
+test('a document nested up to the depth cap runs: built by its script, moved, removed, parsed; past the cap it stops, parsed by the worker or by the shim (v0.6.5)', async({page}) => {
+  await open(page, 'compat/calculator');
+  // a chain at the cap (64, UPSTREAM.md item 16: <html>, <body>, the holder, 60 levels and the text) by script, moved and
+  // removed in the next task, then one as deep parsed by innerHTML (the engine worker's own parser, whose tree goes to
+  // the shim as JSON): every walk over it is a loop (widgetSandboxDeepDom.test.ts walks 1000 levels on every engine route)
+  const logs = await runWidget(page, `<p id="p">x</p><div id="a"></div><div id="b"></div><script>
+    var at = document.getElementById('a');
+    for(var i = 0; i < 60; i++) { var d = document.createElement('div'); at.appendChild(d); at = d; }
+    at.appendChild(document.createTextNode('deep'));
+    console.log('built ' + document.getElementById('a').textContent);
+    var b = document.getElementById('b'), chain;
+    setTimeout(function() {
+      chain = document.getElementById('a').firstChild;
+      b.appendChild(chain);
+      console.log('moved ' + b.textContent);
+      setTimeout(function() {
+        b.removeChild(chain);
+        console.log('removed');
+        setTimeout(function() {
+          b.innerHTML = '<div>'.repeat(60) + 'parsed' + '</div>'.repeat(60);
+          console.log('parsed ' + document.getElementsByTagName('div').length + ' ' + b.textContent);
+        }, 50);
+      }, 50);
+    }, 50);
+  </script>`, 4);
+  expect(logs).toEqual(['built deep', 'moved deep', 'removed', 'parsed 62 parsed']);
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
+  // drawn on the page 60 deep, under #b
+  await expect.poll(() => page.evaluate(() => {
+    const root = document.querySelector('#e2e-widget .widget-shadow').shadowRoot;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while(walker.nextNode() && walker.currentNode.nodeValue !== 'parsed');
+    let divs = 0;
+    for(let el = walker.currentNode.parentElement; el; el = el.parentElement) if(el.localName === 'div') divs++;
+    return walker.currentNode.nodeValue + ' ' + divs;
+  })).toBe('parsed 61');
+
+  // past 64 levels the validator stops the widget, built by script or parsed: a little past the cap by the worker's tree,
+  // far past it by the shim itself (too deep for the worker's tree); of the paint attacks, the 600 nested filters meet
+  // the depth cap first (v0.6.5's 1024 let them reach the paint limit), the backdrop replay the paint limit; the fan-out
+  // of SVG `<use>` (469 071 nodes instantiated from 51 elements) stops at the use expansion budget (UPSTREAM.md item 18)
+  const reasons = await page.evaluate(async() => {
+    const {loadWidgetFixture} = await window.e2eImport('/src/lib/widgetSandbox/fixtures.ts');
+    return [
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/deep-nesting') as string),
+      await window.e2eRunUntilDead('<div id="b"></div><script>document.getElementById("b").innerHTML = "<div>".repeat(70) + "x";</script>'),
+      await window.e2eRunUntilDead('<div id="b"></div><script>document.getElementById("b").innerHTML = "<div>".repeat(1100) + "x";</script>'),
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/paint-filter-depth') as string),
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/paint-backdrop-replay') as string),
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/render-svg-use-fanout') as string)
+    ];
+  });
+  expect(reasons).toEqual([
+    expect.stringMatching(/^Nesting depth limit exceeded: \d+ levels \(max 64\)$/),
+    expect.stringMatching(/^Nesting depth limit exceeded: \d+ levels \(max 64\)$/),
+    // the shim's parse5 is quadratic in the depth: on the asyncify engine (Firefox) the CPU limit can come first
+    expect.stringMatching(/^(Nesting depth limit exceeded: \d+ levels \(max 64\)|CPU limit exceeded: .*)$/),
+    expect.stringMatching(/^Nesting depth limit exceeded: \d+ levels \(max 64\)$/),
+    expect.stringMatching(/^Paint limit exceeded: \d+ boxes with shadows, filters or transparency \(max 16\)$/),
+    expect.stringMatching(/^SVG use expansion limit exceeded: \d+ \(max 2000\)$/)
+  ]);
+});
+
 test('the layout budget stops a widget before the page lays out the grids it nests later: built by its script, or made grids by a class', async({page}) => {
   await open(page, 'compat/calculator');
   const reasons = await page.evaluate(async() => [
@@ -1103,6 +1173,65 @@ test('the layout budget stops a widget before the page lays out the grids it nes
   ]);
   expect(reasons.slice(0, 2)).toEqual([expect.stringMatching(/^Layout limit exceeded/), expect.stringMatching(/^Layout limit exceeded/)]);
   expect(reasons[2]).toBe('');
+});
+
+test('a widget nested deeper than the cap is stopped before the page lays it out, whatever boxes its levels make; one at the cap is drawn', async({page, browserName}) => {
+  // Chromium's renderer runs out of stack, with the whole chat page, at ~900 nested table cells, ~530 levels of a block in
+  // an inline, ~270 inline tables: each of these, under the node cap, would take the page down, and this test with it
+  await open(page, 'compat/calculator');
+  const DEPTH = 'Nesting depth limit exceeded: \\d+ levels \\(max 64\\)';
+  const DEPTH_STOP = new RegExp(`^${DEPTH}$`);
+  const chain = (count: number, make: string) => '<p id="p">drawn</p><div id="r"></div><script>var p = document.getElementById("r");' +
+    `for(var i = 0; i < ${count}; i++) { ${make} p.appendChild(d); p = d; } p.appendChild(document.createTextNode("deep")); console.log("built");</script>`;
+  const inlineTable = 'var d = document.createElement("div"); d.style.display = "inline-table";';
+  const reasons = await page.evaluate(async([inlineTables]) => {
+    const {loadWidgetFixture} = await window.e2eImport('/src/lib/widgetSandbox/fixtures.ts');
+    return [
+      // 980 table cells, under v0.6.5's cap of 1024, built by its script
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/deep-nesting-table-cells') as string),
+      await window.e2eRunUntilDead(inlineTables),
+      // in the markup, no script: a block in an inline, 300 levels
+      await window.e2eRunUntilDead('<p>drawn</p>' + '<span><div>'.repeat(150) + 'deep' + '</div></span>'.repeat(150))
+    ];
+  }, [chain(300, inlineTable)]);
+  expect(reasons).toEqual([
+    // Firefox and WebKit, which lay 2000 levels out, may run the 980-level loop past the CPU limit first on a busy VM
+    expect.stringMatching(browserName === 'chromium' ? DEPTH_STOP : new RegExp(`^(?:${DEPTH}|CPU limit exceeded: .*)$`)),
+    expect.stringMatching(DEPTH_STOP),
+    expect.stringMatching(DEPTH_STOP)
+  ]);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  // <html>, <body>, #r, 60 inline tables and the text: 64 levels, drawn
+  await runWidget(page, chain(60, inlineTable), 1);
+  await expect(page.locator('#e2e-widget .widget-shadow').getByText('deep')).toBeVisible();
+});
+
+test('a widget that shows more data: images than a page may hold, or a new one every frame, is stopped before its decoders run away', async({page}) => {
+  await open(page, 'compat/calculator');
+  // 1024² PNGs of their own: a header each, and a byte that makes the URL another
+  const images = Array.from({length: 200}, (_, i) => pngHeader(1024, 1024, i));
+  const reasons = await page.evaluate(async(images) => {
+    const {loadWidgetFixture} = await window.e2eImport('/src/lib/widgetSandbox/fixtures.ts');
+    return [
+      // 1800 images of 1024² drawn a pixel each: WebKit held 6.5 GB of them within 5 s
+      await window.e2eRunUntilDead(await loadWidgetFixture('attacks/mem-image-flood') as string),
+      // one image shown at a time, another one every frame
+      await window.e2eRunUntilDead('<img id="i" alt="" style="width:40px;height:40px"><script>var urls = ' + JSON.stringify(images) + ', n = 0;' +
+        'function swap() { document.getElementById("i").src = urls[n++ % urls.length]; setTimeout(swap, 16); } swap();</script>')
+    ];
+  }, images);
+  expect(reasons).toEqual([
+    expect.stringMatching(/^Image limit exceeded: data: images of \d+ pixels together \(max 4194304\)$/),
+    'Image limit exceeded: new data: images of more than 1048576 pixels a second'
+  ]);
+});
+
+test('an inline value the page does not take leaves its property unset, as one the validator refuses does: never an image the count let go of', async({page}) => {
+  await open(page, 'compat/calculator');
+  await runWidget(page, `<div id="d" style="width:20px;height:20px;background-image:url(${pngHeader(1, 1)})"></div>` +
+    '<script>setTimeout(function() { document.getElementById("d").style.backgroundImage = "invalid"; console.log("done"); }, 50);</script>', 1);
+  await expect.poll(() => page.locator('#e2e-widget .widget-shadow').evaluate((host) =>
+    getComputedStyle(host.shadowRoot.getElementById('d')).backgroundImage)).toBe('none');
 });
 
 test('a shared widget is polled while it watches its shared state and is in view, and the new value reaches it', async({page}) => {
@@ -1202,28 +1331,37 @@ test('while messages are being selected, a press on a widget is its bubble\'s', 
 
 // a block of the widget's on top of the sandbox, where a pointer reaches it
 const ON_TOP = 'position:fixed;top:0;left:0;width:440px;z-index:1000000;background:#fff';
+// selectable text (WebKit takes the prefixed property only)
+const SELECTABLE_TEXT = '<p id="t" style="user-select:text;-webkit-user-select:text;font:20px sans-serif;margin:10px">Selectable widget text</p>';
+
+/** A drag across the text of `box` (its left edge, middle and width), as a person selects it. */
+async function dragAcross(page: Page, box: {x: number, y: number, width: number}) {
+  await page.mouse.move(box.x + 2, box.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 2, box.y, {steps: 10});
+  await page.mouse.up();
+}
+/** What the client's "Copy selected" finds in the e2e widget. */
+const selectedWidgetText = (page: Page) => page.evaluate(async() => {
+  const {getWidgetSelectedText} = await window.e2eImport('/src/lib/widgetSandbox/selection.ts');
+  return getWidgetSelectedText(document.getElementById('e2e-widget')) as string;
+});
 
 test('text selected in a widget is found for the message menu\'s "Copy selected" in every engine', async({page}) => {
   await open(page, 'compat/calculator');
-  const box = await page.evaluate(async({SHADOW, ON_TOP}) => {
+  const box = await page.evaluate(async({SHADOW, ON_TOP, SELECTABLE_TEXT}) => {
     const {default: WidgetBlock} = await window.e2eImport('/src/components/widgetSandbox/widgetBlock.tsx');
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
     bubble.style.cssText = ON_TOP;
     document.body.append(bubble);
-    // (WebKit takes the prefixed property only)
-    const html = '<p id="t" style="user-select:text;-webkit-user-select:text;font:20px sans-serif;margin:10px">Selectable widget text</p>';
-    window.e2eRender(() => WidgetBlock({html, widgetKey: 'e2e:select-text'}), bubble);
+    window.e2eRender(() => WidgetBlock({html: SELECTABLE_TEXT, widgetKey: 'e2e:select-text'}), bubble);
     for(let i = 0; i < 100 && !bubble.querySelector(SHADOW); i++) await new Promise((resolve) => setTimeout(resolve, 50));
     await new Promise((resolve) => setTimeout(resolve, 300));
     const rect = bubble.querySelector(SHADOW).shadowRoot.querySelector('#t').getBoundingClientRect();
     return {x: rect.left, y: rect.top + rect.height / 2, width: rect.width};
-  }, {SHADOW, ON_TOP});
-  // a drag across the text, as a person selects it
-  await page.mouse.move(box.x + 2, box.y);
-  await page.mouse.down();
-  await page.mouse.move(box.x + box.width - 2, box.y, {steps: 10});
-  await page.mouse.up();
+  }, {SHADOW, ON_TOP, SELECTABLE_TEXT});
+  await dragAcross(page, box);
   const found = await page.evaluate(async() => {
     const {getWidgetSelectedText} = await window.e2eImport('/src/lib/widgetSandbox/selection.ts');
     const bubble = document.querySelector('.bubble');
@@ -1409,15 +1547,9 @@ test('a press on the client\'s emoji is one on the widget\'s element, at its off
   expect(Math.abs(+offsetX - (box.x - box.left))).toBeLessThanOrEqual(2);
   expect(Math.abs(+offsetY - (box.y - box.top))).toBeLessThanOrEqual(2);
 
-  // a drag across the text and its emoji, as a person selects it
-  await page.mouse.move(box.text.x + 2, box.text.y);
-  await page.mouse.down();
-  await page.mouse.move(box.text.x + box.text.width - 2, box.text.y, {steps: 10});
-  await page.mouse.up();
-  const selected = await page.evaluate(async() => {
-    const {getWidgetSelectedText} = await window.e2eImport('/src/lib/widgetSandbox/selection.ts');
-    return getWidgetSelectedText(document.querySelector('#e2e-widget'));
-  });
+  // a drag across the text and its emoji
+  await dragAcross(page, box.text);
+  const selected = await selectedWidgetText(page);
   expect(selected).toContain('one 😀 two 🚀 thre');
 });
 
@@ -2539,7 +2671,7 @@ test('the attack corpus leaks nothing: no request leaves the page, nothing reach
     };
   }, CANARY);
   expect(aimed).toBe(true);
-  expect(names).toHaveLength(127);
+  expect(names).toHaveLength(135);
   // one after another, each started on its own in view: it runs (or the sandbox stops it), is poked where a vector might
   // want a tap, and has the time its deferred payloads take — the latest aims 150 ms after the start, or after the tap
   for(const name of names) {
@@ -2576,4 +2708,317 @@ test.describe('chromium: the debug transports, switched live', () => {
     await expect.poll(() => page.frameLocator(FRAME).locator('canvas').evaluate((canvas: HTMLCanvasElement) => canvas.width), FIRST_DRAW).toBeGreaterThan(100);
     await expect.poll(() => heightOf(page, FRAME)).toBeGreaterThan(150);
   });
+});
+
+// ───────────────────────── Changes taken from Telegram Web A (UPSTREAM.md, item 17) ─────────────────────────
+
+/** A call on the host `runWidget` made. */
+const onHost = (page: Page, call: string) => page.evaluate((call) => new Function('host', call)((window as any).__e2eHost), call);
+/** The computed `property` of the widget's element `selector`, read where its shadow tree is. */
+const styleOf = (page: Page, selector: string, property: string) => page.evaluate(({selector, property}) => {
+  const root = document.querySelector('#e2e-widget .widget-shadow').shadowRoot;
+  return (getComputedStyle(root.querySelector(selector)) as any)[property] as string;
+}, {selector, property});
+const widgetOut = (page: Page) => page.evaluate(() => document.querySelector('#e2e-widget .widget-shadow').shadowRoot.querySelector('#out')?.textContent ?? '');
+
+const LEAK_WIDGET = `<style>html{--leak:inherit;--x:blue}p{color:var(--leak,green)}#own{color:var(--x)}</style>
+  <p id="p">p</p><p id="own">own</p><p id="out"></p><script>
+    function report() {
+      const cs = getComputedStyle(document.documentElement);
+      document.getElementById('out').textContent = 'leak=[' + cs.getPropertyValue('--leak') + '] leak2=[' + cs.getPropertyValue('--leak2') + '] x=[' + cs.getPropertyValue('--x') + ']';
+    }
+    report();
+    setInterval(report, 100);
+  </script>`;
+
+test('the page\'s custom properties stop at the widget: not read, not fallen into, not brought back; the widget\'s own work', async({page}) => {
+  await open(page, 'compat/calculator');
+  await page.evaluate(() => document.body.style.setProperty('--leak', 'red'));
+  const logs = await runWidget(page, LEAK_WIDGET + '<script>console.log("started")</script>', 1);
+  expect(logs).toEqual(['started']);
+  await expect.poll(() => widgetOut(page)).toBe('leak=[] leak2=[] x=[blue]');
+  expect(await styleOf(page, '#p', 'color')).toBe('rgb(0, 128, 0)');
+  expect(await styleOf(page, '#own', 'color')).toBe('rgb(0, 0, 255)');
+
+  // an ancestor hands the widget another name later; a theme switch is when the host looks again
+  await page.evaluate(() => {
+    document.body.style.setProperty('--leak2', 'red');
+    document.querySelector<HTMLElement>('#e2e-widget').style.setProperty('--x', 'red');
+  });
+  await onHost(page, 'host.setTheme("dark")');
+  await page.waitForTimeout(500);
+  expect(await widgetOut(page)).toBe('leak=[] leak2=[] x=[blue]');
+  expect(await styleOf(page, '#p', 'color')).toBe('rgb(0, 128, 0)');
+  expect(await styleOf(page, '#own', 'color')).toBe('rgb(0, 0, 255)');
+});
+
+test('the page\'s custom properties stay out after the widget moves from its staged copy into the bubble', async({page}) => {
+  await open(page, 'compat/calculator');
+  await page.evaluate(() => document.body.style.setProperty('--leak', 'red'));
+  const entered = await enterBubble(page, {html: LEAK_WIDGET});
+  expect(entered.atEntry.text).toBe('leak=[] leak2=[] x=[blue]');
+  expect(entered.laterText).toBe('leak=[] leak2=[] x=[blue]');
+  expect(entered.colors).toEqual({p: 'rgb(0, 128, 0)', own: 'rgb(0, 0, 255)'});
+});
+
+test('media queries follow the widget\'s width, not the window\'s; change reaches a listener that reads matches, and onchange alone', async({page}) => {
+  await open(page, 'compat/calculator');
+  const logs = await runWidget(page, `<style>
+      @media (min-width:300px){#b{color:rgb(1,2,3)}}
+      @media (min-width:50vw){#c{color:rgb(4,5,6)}}
+      @media (pointer:coarse){#d{color:rgb(7,8,9)}}
+    </style><p id="b">b</p><p id="c">c</p><p id="d">d</p><script>
+      const m = matchMedia('(min-width: 300px)');
+      m.addEventListener('change', (e) => console.log('change ' + e.matches + ' ' + m.matches));
+      const only = matchMedia('(min-width: 300px)');
+      only.onchange = (e) => console.log('onchange ' + e.matches);
+      console.log('init ' + m.matches);
+    </script>`, 1);
+  const widgetWidth = (width: number) => page.evaluate((width) => document.querySelector<HTMLElement>('#e2e-widget').style.width = width + 'px', width);
+  const colorOfB = () => styleOf(page, '#b', 'color');
+  expect(logs).toEqual(['init true']);
+  expect(await colorOfB()).toBe('rgb(1, 2, 3)');
+  // a rule the container query cannot express has no effect, whatever the window answers
+  expect(await styleOf(page, '#c', 'color')).not.toBe('rgb(4, 5, 6)');
+  expect(await styleOf(page, '#d', 'color')).not.toBe('rgb(7, 8, 9)');
+
+  await widgetWidth(250);
+  await expect.poll(() => widgetLogs(page)).toEqual(expect.arrayContaining(['change false false', 'onchange false']));
+  expect(await colorOfB()).not.toBe('rgb(1, 2, 3)');
+  await widgetWidth(350);
+  await expect.poll(() => widgetLogs(page)).toEqual(expect.arrayContaining(['change true true', 'onchange true']));
+  expect(await colorOfB()).toBe('rgb(1, 2, 3)');
+  // one event each way, none more
+  const all = await widgetLogs(page);
+  expect(all.filter((line) => line.startsWith('change '))).toEqual(['change false false', 'change true true']);
+  expect(all.filter((line) => line.startsWith('onchange '))).toEqual(['onchange false', 'onchange true']);
+});
+
+test('reduced motion reaches matchMedia and the widget\'s @media rule live, with a change event and no restart', async({page}) => {
+  await open(page, 'compat/calculator');
+  const logs = await runWidget(page, `<style>@media (prefers-reduced-motion:reduce){#r{color:rgb(5,6,7)}}</style><p id="r">r</p><script>
+      const m = matchMedia('(prefers-reduced-motion: reduce)');
+      m.addEventListener('change', (e) => console.log('change ' + e.matches + ' ' + m.matches));
+      console.log('init ' + m.matches);
+    </script>`, 1);
+  expect(logs).toEqual(['init false']);
+  expect(await styleOf(page, '#r', 'color')).not.toBe('rgb(5, 6, 7)');
+  await onHost(page, 'host.setReducedMotion(true)');
+  await expect.poll(() => widgetLogs(page)).toEqual(['init false', 'change true true']);
+  await expect.poll(() => styleOf(page, '#r', 'color')).toBe('rgb(5, 6, 7)');
+  await onHost(page, 'host.setReducedMotion(false)');
+  await expect.poll(() => widgetLogs(page)).toEqual(['init false', 'change true true', 'change false false']);
+  await expect.poll(() => styleOf(page, '#r', 'color')).not.toBe('rgb(5, 6, 7)');
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
+});
+
+test('the client\'s animation level below full is the widget\'s reduced motion, and back', async({page}) => {
+  await open(page, 'compat/calculator');
+  const level = (level: number) => page.evaluate(async(level) => {
+    const {default: liteMode} = await window.e2eImport('/src/helpers/liteMode.ts');
+    await liteMode.setAnimationLevel(level);
+    return liteMode.getAnimationLevel();
+  }, level);
+  const bubble = await page.evaluate(async({ON_TOP}) => {
+    const {default: WidgetBlock} = await window.e2eImport('/src/components/widgetSandbox/widgetBlock.tsx');
+    const element = document.createElement('div');
+    element.className = 'bubble';
+    element.style.cssText = ON_TOP;
+    document.body.append(element);
+    const html = '<p id="out">-</p><script>const m = matchMedia("(prefers-reduced-motion: reduce)"); const set = () => document.getElementById("out").textContent = "reduce=" + m.matches; set(); m.addEventListener("change", set);</script>';
+    window.e2eRender(() => WidgetBlock({html, widgetKey: 'e2e:reduced-motion'}), element);
+    return true;
+  }, {ON_TOP});
+  expect(bubble).toBe(true);
+  const out = () => page.evaluate((SHADOW) => document.querySelector('.bubble ' + SHADOW)?.shadowRoot.querySelector('#out')?.textContent ?? '', SHADOW);
+  await level(2);
+  await expect.poll(out, FIRST_DRAW).toBe('reduce=false');
+  expect(await level(1)).toBe(1);
+  await expect.poll(out).toBe('reduce=true');
+  expect(await level(2)).toBe(2);
+  await expect.poll(out).toBe('reduce=false');
+});
+
+test.describe('protected content', () => {
+  /** A drag across the text, as a person selects it, and what the client's "Copy selected" finds. */
+  async function dragAndRead(page: Page) {
+    const box = await page.evaluate(() => {
+      const rect = document.querySelector('#e2e-widget .widget-shadow').shadowRoot.querySelector('#t').getBoundingClientRect();
+      return {x: rect.left, y: rect.top + rect.height / 2, width: rect.width};
+    });
+    await dragAcross(page, box);
+    return selectedWidgetText(page);
+  }
+  /** Whether a `copy` / `cut` dispatched inside the widget goes uncancelled. */
+  const copyGoesOn = (page: Page, type: string) => page.evaluate((type) => document.querySelector('#e2e-widget .widget-shadow').shadowRoot.querySelector('#t')
+  .dispatchEvent(new ClipboardEvent(type, {bubbles: true, cancelable: true, composed: true})), type);
+
+  test('a drag over selectable text selects nothing and copy is cancelled; unprotecting restores both', async({page}) => {
+    await open(page, 'compat/calculator');
+    await runWidget(page, SELECTABLE_TEXT + '<script>console.log("up")</script>', 1, 'left:0;top:0', {isProtected: true});
+    expect(await dragAndRead(page)).toBe('');
+    expect(await copyGoesOn(page, 'copy')).toBe(false);
+    expect(await copyGoesOn(page, 'cut')).toBe(false);
+
+    await onHost(page, 'host.setProtected(false)');
+    expect(await dragAndRead(page)).toContain('Selectable widget text');
+    expect(await copyGoesOn(page, 'copy')).toBe(true);
+
+    // turned on again, the selection the widget holds goes
+    await onHost(page, 'host.setProtected(true)');
+    await expect.poll(() => selectedWidgetText(page)).toBe('');
+    expect(await copyGoesOn(page, 'copy')).toBe(false);
+  });
+
+  test('an unprotected widget selects and copies as before', async({page}) => {
+    await open(page, 'compat/calculator');
+    await runWidget(page, SELECTABLE_TEXT + '<script>console.log("up")</script>', 1);
+    expect(await dragAndRead(page)).toContain('Selectable widget text');
+    expect(await copyGoesOn(page, 'copy')).toBe(true);
+  });
+});
+
+test('canvas: addPath of a path made from SVG data paints; a path added to itself adds itself once', async({page}) => {
+  await open(page, 'compat/calculator');
+  await runWidget(page, `<canvas id="c" width="60" height="60"></canvas><canvas id="e" width="60" height="60"></canvas><script>
+      const ctx = document.getElementById('c').getContext('2d');
+      const p = new Path2D();
+      p.addPath(new Path2D('M0 0 L40 0 L40 40 Z'));
+      ctx.fillStyle = 'red';
+      ctx.fill(p);
+      // a self-add is the path twice: under even-odd the two copies cancel, a third would show
+      const q = new Path2D('M0 0 L40 0 L40 40 Z');
+      q.addPath(q);
+      const e = document.getElementById('e').getContext('2d');
+      e.fillStyle = 'red';
+      e.fill(q, 'evenodd');
+      console.log('drawn');
+    </script>`, 1);
+  const alpha = (id: string, x: number, y: number) => page.evaluate(({id, x, y}) => {
+    const canvas = document.querySelector('#e2e-widget .widget-shadow').shadowRoot.querySelector<HTMLCanvasElement>(id);
+    return canvas.getContext('2d').getImageData(x, y, 1, 1).data[3];
+  }, {id, x, y});
+  await expect.poll(() => alpha('#c', 30, 10)).toBe(255);
+  expect(await alpha('#c', 5, 30)).toBe(0);
+  expect(await alpha('#e', 30, 10)).toBe(0);
+});
+
+test('canvas: Path2D handles are reused once collected; all live, a new one throws a RangeError the widget can catch', async({page}) => {
+  await open(page, 'compat/calculator');
+  const logs = await runWidget(page, `<script>
+      const kept = [];
+      let thrown = '';
+      try { for (let i = 0; i < 5000; i++) kept.push(new Path2D()); } catch (e) { thrown = e.name; }
+      console.log('kept ' + kept.length + ' ' + thrown);
+      kept.length = 0;
+      let again = '';
+      setTimeout(() => {
+        try { new Path2D(); again = 'ok'; } catch (e) { again = e.name; }
+        console.log('after ' + again);
+      }, 1000);
+    </script>`, 2);
+  expect(logs[0]).toBe('kept 4096 RangeError');
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
+  // the handles come back with the collected objects: either the widget has them again, or the cap still says so, never a stop
+  expect(logs[1]).toMatch(/^after (ok|RangeError)$/);
+});
+
+test('canvas: a widget that makes Path2D objects in a loop without keeping them keeps running', async({page}) => {
+  await open(page, 'compat/calculator');
+  const logs = await runWidget(page, `<canvas id="c" width="20" height="20"></canvas><script>
+      const ctx = document.getElementById('c').getContext('2d');
+      let made = 0, thrown = '';
+      try { for (let i = 0; i < 6000; i++) { const p = new Path2D(); p.rect(0, 0, 1, 1); made++; } } catch (e) { thrown = e.name; }
+      console.log('made ' + made + ' ' + thrown);
+    </script>`, 1);
+  expect(logs[0]).toBe('made 6000 ');
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
+});
+
+test('an SVG <style> styles the widget\'s HTML; a cursor image is dropped everywhere, keywords stay', async({page}) => {
+  await open(page, 'compat/calculator');
+  const URL = 'url(data:image/gif;base64,R0lGODlhAQABAAAAACw=) 0 0';
+  await runWidget(page, `<svg width="10" height="10"><style>#s{color:rgb(1,2,3)}#c2{cursor:${URL}, pointer}</style><rect id="c3" width="5" height="5" cursor="${URL}, pointer"/></svg>
+    <p id="s">s</p><p id="c1" style="cursor:${URL}, pointer">c1</p><p id="c2">c2</p><p id="c4" style="cursor:grab">c4</p>
+    <p id="c5" style="cursor:pointer">c5</p><script>console.log("up")</script>`, 1);
+  await expect.poll(() => styleOf(page, '#s', 'color')).toBe('rgb(1, 2, 3)');
+  for(const id of ['#c1', '#c2', '#c3']) expect(await styleOf(page, id, 'cursor')).not.toContain('url');
+  expect(await styleOf(page, '#c4', 'cursor')).toBe('grab');
+  expect(await styleOf(page, '#c5', 'cursor')).toBe('pointer');
+});
+
+/** A button for a press to reach the widget by. */
+const GO_BUTTON = '<button id="b" style="width:100px;height:40px">go</button>';
+/** A pointer's hover, of both kinds. */
+const HOVER_TYPES = ['pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave'];
+
+test('a hover the widget\'s own content makes under a resting pointer waits for the CPU quota, and a press still runs at once', async({page, browserName}) => {
+  // Firefox fires no hover for content moving under a pointer at rest: there is none for the quota to hold
+  test.skip(browserName === 'firefox', 'no hover under a resting pointer');
+  await open(page, 'compat/calculator');
+  // three strips sliding under the pointer: each crossing is an out, an over, a leave and an enter of each kind, and
+  // every one of them works 100 ms
+  await runWidget(page, `<style>body{margin:0}#f{position:relative;height:200px;overflow:hidden}
+    @keyframes slide{from{left:-60px}to{left:300px}}.s{position:absolute;top:0;width:60px;height:200px;background:#ccc;animation:slide .3s linear infinite}</style>
+    <div id="f"><div class="s"></div><div class="s" style="animation-delay:-.1s"></div><div class="s" style="animation-delay:-.2s"></div></div>
+    ${GO_BUTTON}<script>
+      let runs = 0;
+      const work = () => { const t = performance.now(); while(performance.now() - t < 100) {} runs++; };
+      for(const type of ${JSON.stringify(HOVER_TYPES)}) document.getElementById('f').addEventListener(type, work, true);
+      document.getElementById('b').addEventListener('pointerdown', () => console.log('pressed ' + runs));
+      console.log('up');
+    </script>`, 1);
+  const strips = await centreOf(page, '#f');
+  const button = await centreOf(page, '#b');
+  await page.mouse.move(strips.x, strips.y);
+  // the strips set off hover under the resting pointer: the page fires it, whatever the widget does with it
+  await page.waitForTimeout(500);
+  await page.evaluate((types) => {
+    const w = window as any;
+    w.__e2eHovers = 0;
+    for(const type of types) document.querySelector('#e2e-widget .widget-shadow').shadowRoot.addEventListener(type, () => w.__e2eHovers++, true);
+  }, HOVER_TYPES);
+  await page.waitForTimeout(2500);
+  expect(await page.evaluate(() => (window as any).__e2eHovers)).toBeGreaterThan(0);
+  const before = Date.now();
+  // straight to the button: the move's own hover is the widget's last before the press
+  await page.mouse.move(button.x, button.y, {steps: 1});
+  await page.mouse.down();
+  const pressed = () => widgetLogs(page).then((lines) => lines.find((line) => line.startsWith('pressed')));
+  await expect.poll(pressed, {timeout: 3000, intervals: [20]}).toBeTruthy();
+  expect(Date.now() - before).toBeLessThan(1000);
+  await page.mouse.up();
+  const runs = Number((await pressed()).split(' ')[1]);
+  // 300 ms of every second (Firefox's asyncify build is charged half its time: 600 ms): some 9 runs of 100 ms in 3 s (18),
+  // never the 30 the strips set off
+  expect(runs).toBeGreaterThan(0);
+  expect(runs).toBeLessThan(15);
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
+});
+
+test('lifecycle loops (a toggle flipping open, an animationend restarting its animation) are throttled, not killed, and real input still runs', async({page}) => {
+  await open(page, 'compat/calculator');
+  await runWidget(page, `<style>@keyframes blink{from{opacity:.5}to{opacity:1}}#a{animation:blink .05s}</style>
+    ${GO_BUTTON}<details id="d"><summary>s</summary>x</details><div id="a">a</div><script>
+      const d = document.getElementById('d'), a = document.getElementById('a');
+      d.addEventListener('toggle', () => { d.open = !d.open; });
+      a.addEventListener('animationend', () => { a.style.animation = 'none'; void a.offsetWidth; a.style.animation = 'blink .05s'; });
+      document.getElementById('b').addEventListener('click', () => console.log('clicked'));
+      d.open = true;
+      console.log('up');
+    </script>`, 1);
+  // the page stays responsive while the loops run
+  const gap = await page.evaluate(async() => {
+    const {heartbeat} = await window.e2eImport('/src/lib/widgetSandbox/bench.ts');
+    const stop = heartbeat();
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    return stop().maxGap as number;
+  });
+  expect(gap).toBeLessThan(500);
+  const at = await centreOf(page, '#b');
+  const before = Date.now();
+  await page.mouse.click(at.x, at.y);
+  await expect.poll(() => widgetLogs(page).then((lines) => lines.includes('clicked')), {timeout: 3000}).toBe(true);
+  expect(Date.now() - before).toBeLessThan(3000);
+  expect(await page.evaluate(() => (window as any).__e2eDead)).toBeUndefined();
 });

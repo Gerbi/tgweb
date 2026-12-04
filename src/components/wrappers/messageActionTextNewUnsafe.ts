@@ -4,6 +4,7 @@ import htmlToSpan from '@helpers/dom/htmlToSpan';
 import setInnerHTML, {setDirection} from '@helpers/dom/setInnerHTML';
 import {wrapCallDuration} from '@components/wrappers/wrapDuration';
 import paymentsWrapCurrencyAmount from '@helpers/paymentsWrapCurrencyAmount';
+import wrapStarsAmount from '@components/wrappers/starsAmount';
 import {absNanos, formatFiat} from '@components/wallet/format';
 import {getWalletFiatRate, loadWalletFiatRate, WalletFiatRate} from '@components/wallet/fiat';
 import {formatTransferGrams, wrapGramTransferCompactText} from '@components/wallet/transferText';
@@ -12,7 +13,6 @@ import getPeerId from '@appManagers/utils/peers/getPeerId';
 import I18n, {FormatterArgument, FormatterArguments, i18n, join, langPack, LangPackKey, UNSUPPORTED_LANG_PACK_KEY, _i18n} from '@lib/langPack';
 import {GENERAL_TOPIC_ID, SERVICE_PEER_ID} from '@appManagers/constants';
 import wrapEmojiText from '@lib/richTextProcessor/wrapEmojiText';
-import tsNow from '@helpers/tsNow';
 import wrapPlainText from '@lib/richTextProcessor/wrapPlainText';
 import wrapRichText from '@lib/richTextProcessor/wrapRichText';
 import rootScope from '@lib/rootScope';
@@ -29,13 +29,14 @@ import shouldDisplayGiftCodeAsGift from '@helpers/shouldDisplayGiftCodeAsGift';
 import apiManagerProxy from '@lib/apiManagerProxy';
 import Icon from '@components/icon';
 import {getPriceChangedActionMessageLangParams, getStarGiftActionLangParams} from '@lib/lang';
-import {numberThousandSplitterForStars} from '@helpers/number/numberThousandSplitter';
 import {getCollectibleName} from '@appManagers/utils/gifts/getCollectibleName';
 import {truncateTextWithEntities} from '@lib/richTextProcessor/truncateTextWithEntities';
 import getCommunityServiceMessageKey, {
   getCommunityServiceTitle
 } from '@components/wrappers/getCommunityServiceMessageKey';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import sanitizeDappName from '@lib/wallet/dappName';
+import {getServerTime} from '@stores/serverTime';
 
 async function wrapLinkToMessage(options: WrapMessageForReplyOptions) {
   const wrapped = await wrapMessageForReply(options);
@@ -139,7 +140,7 @@ export async function wrapTopicIcon(options: WrapTopicIconOptions): Promise<stri
   }
 
   return options.plain ?
-    rootScope.managers.appEmojiManager.getCustomEmojiDocument(iconEmojiId).then((doc) => doc.stickerEmojiRaw) :
+    rootScope.managers.appEmojiManager.getCustomEmojiDocument(iconEmojiId).then((doc) => doc?.stickerEmojiRaw || '') :
     wrapCustomEmojiAwaited({
       ...options,
       docIds: [iconEmojiId]
@@ -720,8 +721,9 @@ export default async function wrapMessageActionTextNewUnsafe(options: WrapMessag
 
       case 'messageActionWalletTonConnectRequest': {
         // * a connected app's request (TON Connect): pending until the server marks it answered or it expires
-        const name = action.dapp_name?.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
-        const state = action.pFlags.accepted ? 'Processed' : action.pFlags.declined ? 'Declined' : action.expires <= tsNow(true) ? 'Expired' : 'Pending';
+        // * the app's own name, on one line and no longer than a name: it opens a line the client's words follow
+        const name = sanitizeDappName(action.dapp_name);
+        const state = action.pFlags.accepted ? 'Processed' : action.pFlags.declined ? 'Declined' : action.expires <= getServerTime() ? 'Expired' : 'Pending';
         // * what a pending request asks for, by its method (tdesktop): a transfer unless named otherwise
         const asks = state === 'Pending' && name && (action.topic === 'signData' || action.topic === 'disconnect') ? action.topic : '';
         langPackKey = (asks ?
@@ -972,7 +974,7 @@ export default async function wrapMessageActionTextNewUnsafe(options: WrapMessag
       }
       case 'messageActionSuggestedPostSuccess': {
         langPackKey = 'SuggestedPosts.PostSuccess';
-        args = [wrapEmojiText('✅'), i18n('Stars', [numberThousandSplitterForStars(action.price.amount)])];
+        args = [wrapEmojiText('✅'), wrapStarsAmount(action.price)];
         break;
       }
       case 'messageActionSuggestedPostRefund': {
@@ -989,7 +991,7 @@ export default async function wrapMessageActionTextNewUnsafe(options: WrapMessag
         langPackKey = message.pFlags.out ? 'StarGiftOffer.Outgoing' : 'StarGiftOffer.Incoming';
         args = [
           getNameDivHTML(message.peerId, plain),
-          i18n('Stars', [numberThousandSplitterForStars(action.price.amount)]),
+          wrapStarsAmount(action.price),
           getCollectibleName(action.gift as StarGift.starGiftUnique)
         ];
         break;
@@ -1002,7 +1004,7 @@ export default async function wrapMessageActionTextNewUnsafe(options: WrapMessag
         }
         args = [
           getNameDivHTML(message.peerId, plain),
-          i18n('Stars', [numberThousandSplitterForStars(action.price.amount)]),
+          wrapStarsAmount(action.price),
           getCollectibleName(action.gift as StarGift.starGiftUnique)
         ];
         break;

@@ -412,17 +412,30 @@ export default class FiltersStorage extends AppManager {
    * in the order they were selected in.
    */
   public async toggleDialogsPin(filterId: number, peerIds: PeerId[], pinned: boolean) {
+    const folder = this.filters[filterId];
+    if(!folder) {
+      throw makeError('PINNED_DIALOGS_CHANGED');
+    }
+
+    const limit = pinned ? await this.apiManager.getLimit('folderPeers') : 0;
+    // after the limit is known: the folder may have been edited while the app config was loading
     const filter = this.filters[filterId];
-    if(!filter) {
+    if(filter !== folder) {
       throw makeError('PINNED_DIALOGS_CHANGED');
     }
 
     const changing = new Set(peerIds);
     const rest = filter.pinnedPeerIds.filter((peerId) => !changing.has(peerId));
     const pinnedPeerIds = pinned ? [...peerIds, ...rest] : rest;
-    // the limit is about the pins the folder would end up with, so the change is whole or not at all
-    if(pinned && pinnedPeerIds.length > await this.apiManager.getLimit('folderPin')) {
-      throw makeError('PINNED_DIALOGS_TOO_MUCH');
+    // the limit is of the chats the folder would end up with - the ones it includes and the pinned ones, a pin adds its
+    // chat to them (tdesktop's `pinnedChatsLimit` of a folder) - so the change is whole or not at all. A folder that
+    // is over the limit already (it was lowered) still takes a pin of a chat it holds
+    if(pinned) {
+      const held = new Set([...(filter.includePeerIds || []), ...filter.pinnedPeerIds]);
+      const total = new Set([...held, ...peerIds]).size;
+      if(total > held.size && total > limit) {
+        throw makeError('PINNED_DIALOGS_TOO_MUCH');
+      }
     }
 
     return this.setFilterPinnedPeers(filter, pinnedPeerIds);
@@ -871,11 +884,14 @@ export default class FiltersStorage extends AppManager {
     });
   }
 
-  public editExportedInvite(id: number, slug: string, peerIds: PeerId[], title: string) {
+  /**
+   * The link's chats, and only them: its name stays what it is - one given in another client too, as tdesktop edits
+   * the chats of a link (edit_filter_links.cpp, `f_peers` alone)
+   */
+  public editExportedInvite(id: number, slug: string, peerIds: PeerId[]) {
     return this.apiManager.invokeApi('chatlists.editExportedInvite', {
       chatlist: this.getChatlistInput(id),
       slug,
-      title,
       peers: peerIds.map((peerId) => this.appPeersManager.getInputPeerById(peerId))
     });
   }

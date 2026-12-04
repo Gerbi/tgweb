@@ -1,3 +1,4 @@
+import wrapStarsAmount from '@components/wrappers/starsAmount';
 import type {MyStarGift} from '@appManagers/appGiftsManager';
 import deferredPromise from '@helpers/cancellablePromise';
 import rootScope from '@lib/rootScope';
@@ -9,7 +10,6 @@ import {MessageAction, StarGift} from '@layer';
 import {toastNew} from '@components/toast';
 import {wrapFormattedDuration} from '@components/wrappers/wrapDuration';
 import formatDuration from '@helpers/formatDuration';
-import tsNow from '@helpers/tsNow';
 import RowTsx from '@components/rowTsx';
 import {wrapSolidComponent} from '@helpers/solid/wrapSolidComponent';
 import {getCollectibleName} from '@appManagers/utils/gifts/getCollectibleName';
@@ -33,6 +33,7 @@ import {useAppConfig} from '@stores/appState';
 import bigInt from 'big-integer';
 import {STARS_CURRENCY, TON_CURRENCY} from '@appManagers/constants';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 export function transferStarGiftConfirmationPopup(options: {
   gift: MyStarGift,
@@ -84,16 +85,13 @@ export function transferStarGiftConfirmationPopup(options: {
 
   const popupText = () => {
     if(options.fromOffer) {
-      let amount: HTMLElement
+      const amount = wrapStarsAmount(options.fromOffer.price);
       let amountAfterComission: HTMLElement
-
       if(options.fromOffer.price._ === 'starsTonAmount') {
-        amount = i18n('SuggestedPosts.TONAmount', [formatNanoton(options.fromOffer.price.amount, 2)])
         const commission = appConfig.ton_stargift_resale_commission_permille;
         const nanotonAfter = bigInt(options.fromOffer.price.amount as number).multiply(commission).divide(1000).toString()
         amountAfterComission = i18n('SuggestedPosts.TONAmount', [formatNanoton(nanotonAfter, 2)])
       } else {
-        amount = i18n('Stars', [numberThousandSplitterForStars(options.fromOffer.price.amount)])
         const commission = appConfig.stars_stargift_resale_commission_permille;
         amountAfterComission = i18n('Stars', [numberThousandSplitterForStars(Math.floor(
           Number(options.fromOffer.price.amount) * (commission / 1000))
@@ -205,7 +203,7 @@ export default function transferStarGift(gift: MyStarGift, toPeerId?: PeerId): P
   const {saved, input} = gift;
   const raw = gift.raw as StarGift.starGiftUnique;
 
-  const now = tsNow(true);
+  const now = getServerTime();
   if(saved.can_transfer_at !== undefined && saved.can_transfer_at > now) {
     toastNew({
       langPackKey: 'StarGiftTransferCooldown',

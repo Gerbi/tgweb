@@ -8,7 +8,7 @@
 import type {MyTopPeer} from '@appManagers/appUsersManager';
 import tsNow from '@helpers/tsNow';
 import setBooleanFlag from '@helpers/object/setBooleanFlag';
-import {ChannelParticipantsFilter, ChannelsChannelParticipants, ChannelParticipant, Chat, ChatFull, ChatParticipants, ChatPhoto, ExportedChatInvite, InputChannel, InputFile, InputPhoto, SendMessageAction, Update, UserFull, Photo, PhotoSize, Updates, ChatParticipant, PeerSettings, SendAsPeer, InputGroupCall, Birthday, TextWithEntities, UsersUserFull, MessagesChatFull, ProfileTab, Document, InputCollectible, ReportReason, WallPaper, ShareTheme, ShareThemeBackdropOption, ShareThemeBackdrops} from '@layer';
+import {ChannelParticipantsFilter, ChannelsChannelParticipants, ChannelParticipant, Chat, ChatFull, ChatParticipants, ChatPhoto, ExportedChatInvite, InputChannel, InputFile, InputPhoto, SendMessageAction, Update, UserFull, Photo, PhotoSize, Updates, ChatParticipant, PeerSettings, SendAsPeer, InputGroupCall, Birthday, TextWithEntities, UsersUserFull, MessagesChatFull, ProfileTab, Document, InputCollectible, ReportReason, WallPaper, ShareTheme, ShareThemeBackdropOption, ShareThemeBackdrops, UserProfilePhoto} from '@layer';
 import SearchIndex from '@lib/searchIndex';
 import {AppManager} from '@appManagers/manager';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
@@ -61,6 +61,10 @@ export class AppProfileManager extends AppManager {
   private usersBlocked: Map<UserId, boolean> = new Map();
   private chatsFull: {[id: ChatId]: ChatFull} = {};
   private fullExpiration: {[peerId: PeerId]: number} = {};
+  // * a tick for every change of a user made here (`markUserChanged`), and each user's last one: a full user asked for
+  // * before it holds what the change replaced
+  private userChangeClock = 0;
+  private userChangedAt: Map<UserId, number> = new Map();
   private botCommandsByPeer: State['botCommands'] = {};
   private typingsInPeer: {[key: string]: UserTyping[]};
   private peerSettings: {[peerId: PeerId]: PeerSettings};
@@ -98,8 +102,16 @@ export class AppProfileManager extends AppManager {
 
       updatePeerWallpaper: this.onUpdatePeerWallpaper,
 
-      updateBotCommands: this.onUpdateBotCommands
+      updateBotCommands: this.onUpdateBotCommands,
+
+      updateUser: this.onUpdateUser,
+
+      updateBotMenuButton: this.onUpdateBotMenuButton
     });
+
+    // * the user, or what their full profile holds, changed: a full user asked for before it holds what was replaced
+    this.rootScope.addEventListener('user_update', (userId) => this.markUserChanged(userId));
+    this.rootScope.addEventListener('user_full_update', (userId) => this.markUserChanged(userId));
 
     this.rootScope.addEventListener('chat_update', (chatId) => {
       const fullChat = this.chatsFull[chatId];
@@ -309,12 +321,21 @@ export class AppProfileManager extends AppManager {
     }
 
     const settingsAskedAt = this.appNotificationsManager.getSettingsClock();
+    const changeAskedAt = this.userChangeClock;
     return this.apiManager.invokeApiSingleProcess({
       method: 'users.getFullUser',
       params: {
         id: this.appUsersManager.getUserInput(id)
       },
-      processResult: (usersUserFull) => {
+      // * asked anew, it is not the answer to a request sent before what changed: that one's callers get this one's
+      options: {overwrite: override},
+      processResult: (usersUserFull): MaybePromise<UserFull> => {
+        // * asked before a change of the user made here was done, it would put back what the change replaced (a deleted
+        // * photo, the old name): asked for again instead, its callers get that answer
+        if(this.userChangedAt.get(id) > changeAskedAt) {
+          return this.getProfile(id, true);
+        }
+
         return this.saveFullPeerResult(peerId, usersUserFull, settingsAskedAt) as UserFull;
       }
     });
@@ -564,7 +585,10 @@ export class AppProfileManager extends AppManager {
 
   public modifyCachedFullPeer(peerId: PeerId, modify: (fullPeer: UserFull | ChatFull) => boolean | void) {
     const fullPeer = this.getCachedProfileByPeerId(peerId);
-    if(fullPeer) {
+    if(!fullPeer) {
+      // * nothing here to change, but a full user on its way holds what is no longer so
+      if(peerId.isUser()) this.markUserChanged(peerId.toUserId());
+    } else {
       if(modify(fullPeer) === false) {
         return;
       }
@@ -718,6 +742,8 @@ export class AppProfileManager extends AppManager {
       params: {
         chat_id: id
       },
+      // * asked anew, it is not the answer to a request sent before what changed: that one's callers get this one's
+      options: {overwrite: override},
       processResult: (result) => {
         return this.saveFullPeerResult(peerId, result, settingsAskedAt) as ChatFull.chatFull;
       }
@@ -735,15 +761,32 @@ export class AppProfileManager extends AppManager {
       return chatFull.exported_invite.link;
     }
 
-    return this.apiManager.invokeApi('messages.exportChatInvite', {
-      peer: this.appPeersManager.getInputPeerById(id.toPeerId(true))
+    // * the chat's permanent link, made anew: the one it had stops working (Android's ChatEditTypeActivity.generateLink).
+    // * Without the flag the server only adds one more link, and "Revoke" left the old one working. Asks that overlap
+    // * share one request, or the second would revoke the link the first hands out
+    return this.apiManager.invokeApiSingle('messages.exportChatInvite', {
+      peer: this.appPeersManager.getInputPeerById(id.toPeerId(true)),
+      legacy_revoke_permanent: true
     }).then((exportedInvite) => {
-      const cachedFullChat = this.chatsFull[id];
-      if(cachedFullChat && cachedFullChat._ !== 'communityFull') {
-        cachedFullChat.exported_invite = exportedInvite;
+      this.setCachedChatInvite(id, exportedInvite);
+      return (exportedInvite as ExportedChatInvite.chatInviteExported).link;
+    });
+  }
+
+  /**
+   * The chat's own invite link, as its cached full chat hands it out from now on; with `replacing`, only in place of
+   * that link (another admin's link revoked leaves the chat's own alone)
+   */
+  public setCachedChatInvite(id: ChatId, exportedInvite: ExportedChatInvite, replacing?: string) {
+    this.modifyCachedFullChat(id, (cachedFullChat) => {
+      if(
+        cachedFullChat._ === 'communityFull' ||
+        (replacing && (cachedFullChat.exported_invite as ExportedChatInvite.chatInviteExported)?.link !== replacing)
+      ) {
+        return false;
       }
 
-      return (exportedInvite as ExportedChatInvite.chatInviteExported).link;
+      cachedFullChat.exported_invite = exportedInvite;
     });
   }
 
@@ -1259,7 +1302,8 @@ export class AppProfileManager extends AppManager {
     }).then((updateResult) => {
       const photo = updateResult.photo as Photo.photo;
       const hasVideo = !!video || !!photo.video_sizes?.length;
-      if(!updateResult.users.length) {
+      // * the public photo is not the one the user wears: the server sends no user for it, nor is one made up here
+      if(!updateResult.users.length && !fallback) {
         const strippedThumb = photo.sizes.find((size) => size._ === 'photoStrippedSize') as PhotoSize.photoStrippedSize;
         updateResult.users.push({
           ...(botId ? this.appUsersManager.getUser(botId) : this.appUsersManager.getSelf()),
@@ -1281,10 +1325,18 @@ export class AppProfileManager extends AppManager {
       });
 
       const userId = peerId.toUserId();
+      // * before its own updateUser: the profile that asks for is the changed one
+      this.markUserChanged(userId);
       this.apiUpdatesManager.processLocalUpdate({
         _: 'updateUser',
         user_id: userId
       });
+
+      if(fallback) {
+        // * the profile holds it
+        delete this.usersFull[userId];
+        this.rootScope.dispatchEvent('peer_photos_update', {peerId});
+      }
     });
   }
 
@@ -1314,6 +1366,7 @@ export class AppProfileManager extends AppManager {
       this.appUsersManager.saveApiUsers(updateResult.users);
       // Refresh user_full so personal_photo / fallback_photo come through.
       delete this.usersFull[opts.userId];
+      this.markUserChanged(opts.userId);
       this.apiUpdatesManager.processLocalUpdate({
         _: 'updateUser',
         user_id: opts.userId
@@ -1348,27 +1401,50 @@ export class AppProfileManager extends AppManager {
   }
 
   private setProfilePhoto({id, fallback, botId}: {id: InputPhoto, fallback?: boolean, botId?: BotId}) {
+    const userId = botId || this.rootScope.myId.toUserId();
+    const mainPhotoId = this.getMainPhotoId(userId);
     return this.apiManager.invokeApi('photos.updateProfilePhoto', {
       id,
       fallback: fallback || undefined,
       bot: botId ? this.appUsersManager.getUserInput(botId) : undefined
     }).then(() => {
-      this.apiManager.clearCache('photos.getUserPhotos', () => true);
-      const userId = botId || this.rootScope.myId.toUserId();
       delete this.usersFull[userId];
-      return this.appUsersManager.getApiUsers([userId]);
+      return this.refreshUserPhotos(userId, mainPhotoId);
     });
   }
 
   public deletePhotos(photoIds: string[]) {
+    const userId = this.rootScope.myId.toUserId();
+    const mainPhotoId = this.getMainPhotoId(userId);
     return this.apiManager.invokeApiSingle('photos.deletePhotos', {
       id: photoIds.map((photoId) => {
         const photo = this.appPhotosManager.getPhoto(photoId);
         return getPhotoInput(photo);
       })
     }).then((deletedList) => {
-      this.apiManager.clearCache('photos.getUserPhotos', () => true);
-      return this.appUsersManager.getApiUsers([this.rootScope.myId.toUserId()]).then(() => deletedList);
+      return this.refreshUserPhotos(userId, mainPhotoId).then(() => deletedList);
+    });
+  }
+
+  private getMainPhotoId(userId: UserId) {
+    return (this.appUsersManager.getUser(userId)?.photo as UserProfilePhoto.userProfilePhoto)?.photo_id;
+  }
+
+  /**
+   * Asks for the user anew once their photos changed. A new main photo is told by `avatar_update`; any other
+   * change — one of the others deleted, the public one set or removed — by `peer_photos_update` here, for what
+   * lists them all (the profile's photos).
+   * @param mainPhotoId the main photo before the change
+   */
+  private refreshUserPhotos(userId: UserId, mainPhotoId: Photo.photo['id']) {
+    this.markUserChanged(userId);
+    this.apiManager.clearCache('photos.getUserPhotos', () => true);
+    return this.appUsersManager.getApiUsers([userId]).then((users) => {
+      if(this.getMainPhotoId(userId) === mainPhotoId) {
+        this.rootScope.dispatchEvent('peer_photos_update', {peerId: userId.toPeerId()});
+      }
+
+      return users;
     });
   }
 
@@ -1787,6 +1863,32 @@ export class AppProfileManager extends AppManager {
     }
   };
 
+  /**
+   * A user's full profile loaded here, asked anew: the one here stays as it is until the new one comes (desktop's
+   * updateFullForced, for a user it loaded fully). One not loaded is left to whoever asks for it
+   */
+  public reloadCachedFullUser(userId: UserId) {
+    if(!this.usersFull[userId]) {
+      return;
+    }
+
+    Promise.resolve(this.getProfile(userId, true)).catch(noop);
+  }
+
+  /**
+   * The user changed here: a full user asked for before it and answered after it is not saved over it (`getProfile`).
+   * A change of the user (`user_update`, which a save that changes nothing does not send) or of their full profile
+   * here (`user_full_update`) tells it by itself; what changes on the server alone (photos) tells it itself
+   */
+  public markUserChanged(userId: UserId) {
+    this.userChangedAt.set(userId, ++this.userChangeClock);
+  }
+
+  // * what a user's full profile holds changed
+  private onUpdateUser = (update: Update.updateUser) => {
+    this.reloadCachedFullUser(update.user_id);
+  };
+
   private onUpdatePeerBlocked = (update: Update.updatePeerBlocked) => {
     const peerId = this.appPeersManager.getPeerId(update.peer_id);
     if(this.appPeersManager.isUser(peerId)) {
@@ -1879,6 +1981,20 @@ export class AppProfileManager extends AppManager {
 
     this.modifyCachedFullPeer(peerId, (fullPeer) => {
       return this.applyBotCommands(peerId, fullPeer, update.bot_id, update.commands);
+    });
+  };
+
+  /**
+   * A bot's new menu button: into its loaded profile, which the chat with it draws the button from. One not loaded gets
+   * it with the profile (tdesktop applies it only to bot info that is in, too)
+   */
+  private onUpdateBotMenuButton = (update: Update.updateBotMenuButton) => {
+    this.modifyCachedFullUser(update.bot_id, (userFull) => {
+      if(!userFull.bot_info) {
+        return false;
+      }
+
+      userFull.bot_info.menu_button = update.button;
     });
   };
 

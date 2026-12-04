@@ -32,6 +32,56 @@ export function requestAppWindowFrame(callback: FrameRequestCallback): () => voi
 }
 
 /**
+ * One run of `callback` in a frame of the window the app is in, however often it is asked for before that frame; a flag
+ * that any of those asks raised reaches it. A frame asked of a window the app has just left (a closing Document PiP)
+ * never comes, so it is asked of the new one. `cancel` drops the frame, and the asks after it do nothing
+ */
+export function createAppWindowFrameScheduler(callback: (flag: boolean) => void) {
+  let cancelFrame: () => void, flag = false, cancelled = false;
+  const dropFrame = () => {
+    cancelFrame?.();
+    cancelFrame = undefined;
+  };
+  const run = () => {
+    cancelFrame = undefined;
+    const raised = flag;
+    flag = false;
+    callback(raised);
+  };
+
+  const unsubscribe = onAppWindowChange(() => {
+    if(cancelFrame) {
+      dropFrame();
+      schedule();
+    }
+  });
+
+  function schedule(raise = false) {
+    if(cancelled) return;
+    flag ||= raise;
+    cancelFrame ||= requestAppWindowFrame(run);
+  }
+
+  schedule.cancel = () => {
+    cancelled = true;
+    unsubscribe();
+    dropFrame();
+  };
+
+  return schedule;
+}
+
+/**
+ * A timeout of the window the app is in (Document PiP runs its timers while the tab under it sleeps); the function it
+ * gives cancels it there, wherever the app has gone since
+ */
+export function setAppWindowTimeout(callback: () => void, delay: number): () => void {
+  const win = activeWindow;
+  const id = win.setTimeout(callback, delay);
+  return () => win.clearTimeout(id);
+}
+
+/**
  * The body where transient overlays (context menus, popups, tooltips, the media viewer) should mount.
  * It's the active app window's body — so an overlay opened while the client is popped out lands in the
  * Document PiP window instead of the now-background tab. The whole app lives in one window at a time,

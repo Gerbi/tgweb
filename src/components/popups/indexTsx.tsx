@@ -13,7 +13,7 @@ import {getMiddleware, MiddlewareHelper} from '@helpers/middleware';
 import findUpClassName from '@helpers/dom/findUpClassName';
 import animationIntersector, {AnimationItemGroup} from '@components/animationIntersector';
 import appNavigationController, {NavigationItem} from '@components/appNavigationController';
-import {addFullScreenListener, getFullScreenElement} from '@helpers/dom/fullScreen';
+import {addFullScreenListener, cancelFullScreen, getFullScreenElement} from '@helpers/dom/fullScreen';
 import ListenerSetter from '@helpers/listenerSetter';
 import {hotEffect} from '@helpers/hotModule';
 import {bindActiveWindowListener, getOverlayRoot} from '@helpers/appWindow';
@@ -25,15 +25,16 @@ import {doubleRaf} from '@helpers/schedulers';
 import Scrollable, {ScrollableContextValue} from '@components/scrollable2';
 import cancelEvent from '@helpers/dom/cancelEvent';
 import {simulateClickEvent} from '@helpers/dom/clickEvent';
-import isSendShortcutPressed, {isSendShortcutLeft} from '@helpers/dom/isSendShortcutPressed';
+import isSendShortcutPressed, {isImeKeyEvent, isSendShortcutLeft} from '@helpers/dom/isSendShortcutPressed';
 import noop from '@helpers/noop';
 import blurActiveElement from '@helpers/dom/blurActiveElement';
 import Modes from '@config/modes';
-import createFocusTrap, {FocusTrap} from '@helpers/dom/focusTrap';
+import createFocusTrap, {FocusTrap, refocusIfLost} from '@helpers/dom/focusTrap';
 import isKeyboardControl from '@helpers/dom/isKeyboardControl';
 import isTargetAnInput from '@helpers/dom/isTargetAnInput';
 import placeCaretAtEnd from '@helpers/dom/placeCaretAtEnd';
 import updateScrollRegionFocusable from '@helpers/dom/scrollRegion';
+import createPressHold, {PressHold} from '@helpers/dom/pressHold';
 
 export type PopupButton = {
   text?: HTMLElement | DocumentFragment | Text,
@@ -66,6 +67,11 @@ export type PopupOptions = Partial<{
    * nothing else is focused.
    */
   initialFocus?: Accessor<HTMLElement | undefined>,
+  /**
+   * It comes up by itself (a request that arrived, a window a link opened), so under whatever the person is pressing
+   * then: its buttons but the cancelling ones take no press until it has been left alone for a moment (`pressHold`)
+   */
+  holdPresses: boolean,
   old: boolean
 }>;
 
@@ -113,6 +119,8 @@ export type PopupContextValue = {
   container: HTMLElement | undefined,
   kind: symbol | undefined,
   keepOnAccountSwitch: boolean,
+  /** `holdPresses`: what a control of its own that acts asks before acting, and what starts the moment over */
+  pressHold?: PressHold,
   old?: boolean
 };
 
@@ -132,7 +140,43 @@ const DEFAULT_APPEND_TO = document.body;
 const [fullScreenElement, setFullScreenElement] = createSignal<HTMLElement>(null);
 
 const onFullScreenChange = () => {
+  // * a popup following full screen into what is in it or out of it is taken out of the page on the way, and the
+  // * focus it held is dropped: it is given back
+  const focused = Modes.a11y ? document.activeElement as HTMLElement : undefined;
+  const inPopup = focused && PopupElement.POPUPS.some((popup) => popup.element?.contains(focused));
   setFullScreenElement((getFullScreenElement() as HTMLElement) || null);
+  if(inPopup) refocusIfLost(focused);
+
+  leaveFullScreenUnderPopups();
+};
+
+// * whether anything of an element is drawn: not under `display: none`, nor put into a frame or a video, which draw their
+// * own content instead of their children
+const isRendered = (element: Element) => element.isConnected &&
+  (element.checkVisibility?.() ?? element.getClientRects().length > 0);
+
+// * a popup goes into what is in full screen to stay over it, but nothing is drawn of it in a frame or a video, nor in
+// * an element that is not rendered (a page of the in-app browser hidden in full screen)
+const canHoldPopups = (element: Element) => !/^(IFRAME|VIDEO|OBJECT|EMBED)$/.test(element.tagName) && isRendered(element);
+
+/** What is in full screen and has the popups put into it, to stay over it: the popups do not cover it then */
+export const fullScreenPopupHolder = () => {
+  const element = fullScreenElement();
+  return element && canHoldPopups(element) ? element : null;
+};
+
+// * so such a full screen is left while a popup is open: the popup would be unseen under it
+function leaveFullScreenUnderPopups() {
+  const element = getFullScreenElement();
+  if(element && !canHoldPopups(element) && PopupElement.POPUPS.some((popup) => popup.shown() && !popup.element?.contains(element))) {
+    cancelFullScreen();
+  }
+}
+
+// * what is in full screen covers the rest of the page: a popup outside of it is not seen
+const isCoveredByFullScreen = (popup: HTMLElement) => {
+  const element = getFullScreenElement();
+  return !!element && element.ownerDocument === popup.ownerDocument && !element.contains(popup) && !popup.contains(element);
 };
 
 hotEffect(import.meta.hot, () => {
@@ -191,6 +235,7 @@ const PopupElement = (props: {
   const night = overlayCounter.isDarkOverlayActive;
   const confirmShortcutIsSendShortcut = props.confirmShortcutIsSendShortcut || false;
   const isConfirmationNeededOnClose = props.isConfirmationNeededOnClose;
+  const pressHold = props.holdPresses ? createPressHold() : undefined;
 
   let focusTrap: FocusTrap;
   let previouslyFocusedEl: HTMLElement;
@@ -220,6 +265,8 @@ const PopupElement = (props: {
     previouslyFocusedEl = realmDocument.activeElement as HTMLElement;
     tooltipController.closeAll();
     setShown(true);
+    leaveFullScreenUnderPopups();
+    pressHold?.start();
     props.onShow?.();
     const navItem: NavigationItem = {
       type: 'popup',
@@ -284,9 +331,10 @@ const PopupElement = (props: {
       const handleKeydown = (e: KeyboardEvent) => {
         const btnConfirm = value.btnConfirmOnEnter;
         // closed already: its listener goes with its fade
-        if(destroyed() || (e.defaultPrevented && !isSendShortcutLeft(e)) || e.isComposing || e.repeat || !btnConfirm ||
+        if(destroyed() || (e.defaultPrevented && !isSendShortcutLeft(e)) || isImeKeyEvent(e) || e.repeat || !btnConfirm ||
            (btnConfirm as HTMLButtonElement).disabled ||
-           PopupElement.POPUPS[PopupElement.POPUPS.length - 1] !== value) {
+           PopupElement.POPUPS[PopupElement.POPUPS.length - 1] !== value ||
+           !(confirmShortcutIsSendShortcut ? isSendShortcutPressed(e) : e.key === 'Enter')) {
           return;
         }
 
@@ -299,10 +347,15 @@ const PopupElement = (props: {
           return;
         }
 
-        if(confirmShortcutIsSendShortcut ? isSendShortcutPressed(e) : e.key === 'Enter') {
-          simulateClickEvent(btnConfirm);
-          cancelEvent(e);
+        // * only a popup on screen is answered: not one where nothing of it is drawn, nor one covered by what is
+        // * in full screen (leaving it takes the browser a moment). Asked of the key that confirms alone: it lays the
+        // * page out, and a key typed into the popup's field would pay for it
+        if(!isRendered(popupElement()) || isCoveredByFullScreen(popupElement())) {
+          return;
         }
+
+        simulateClickEvent(btnConfirm);
+        cancelEvent(e);
       };
 
       middlewareHelper.get().onClean(bindActiveWindowListener((win) => win.document.body, 'keydown', handleKeydown));
@@ -375,7 +428,7 @@ const PopupElement = (props: {
   // and the Portal tearing it down to try took the panel out of full screen. A memo, so that the
   // Portal moves only when the place changes: rebuilt in place, it did the same.
   const portalMount = createMemo(() => {
-    const element = fullScreenElement();
+    const element = fullScreenPopupHolder();
     return element && !popupElement()?.contains(element) ? element : capturedRoot;
   });
   const [containerElement, setContainerElement] = createSignal<HTMLElement>();
@@ -421,6 +474,7 @@ const PopupElement = (props: {
     get container() { return containerElement(); },
     kind: props.kind,
     keepOnAccountSwitch: !!props.keepOnAccountSwitch,
+    pressHold,
     old: props.old
   };
 
@@ -772,6 +826,7 @@ PopupElement.Button = (props: {
   langKey?: LangPackKey,
   langArgs?: FormatterArguments,
   danger?: boolean,
+  /** it only says no: a popup that holds presses (`holdPresses`) never holds it */
   cancel?: boolean,
   noRipple?: boolean,
   iconLeft?: Icon,
@@ -783,6 +838,8 @@ PopupElement.Button = (props: {
   confirm?: boolean,
   /** Overlays a spinner on the button while an async `callback` is in flight. */
   preloader?: boolean,
+  /** Busy by the caller's own state rather than its callback's: the same spinner over the button as `preloader`'s */
+  pending?: boolean,
   /** The label to show instead of the button's own while an async `callback` is in flight. */
   pendingLangKey?: LangPackKey
 }) => {
@@ -790,9 +847,10 @@ PopupElement.Button = (props: {
 
   const [disabled, setDisabled] = createSignal(false);
   const [pending, setPending] = createSignal(false);
+  const showsPending = () => !!props.pending || (!!props.preloader && pending());
 
   const handleClick = async(e: MouseEvent) => {
-    if(context.destroyed) return;
+    if(context.destroyed || (!props.cancel && context.pressHold?.take() === false)) return;
     let result = props.callback?.(e);
     if(result !== undefined && result instanceof Promise) {
       setDisabled(true);
@@ -832,7 +890,7 @@ PopupElement.Button = (props: {
     // the spinner is absolutely positioned over the whole button, so it goes in as a child of its own
     // rather than through `Button`, whose single slot is taken by the label
     createEffect(() => {
-      if(!props.preloader || !pending()) {
+      if(!showsPending()) {
         return;
       }
 
@@ -849,7 +907,7 @@ PopupElement.Button = (props: {
       class={classNames(
         !props.noDefaultClass && 'popup-button btn',
         props.noDefaultClass ? undefined : (props.danger ? 'danger' : 'primary'),
-        props.preloader && pending() && 'is-pending',
+        showsPending() && 'is-pending',
         props.class
       )}
       noRipple={props.noRipple}

@@ -6,12 +6,14 @@ import type {UserTyping} from '@appManagers/appProfileManager';
 import type {MyDraftMessage} from '@appManagers/appDraftsManager';
 import type {ConnectionStatusChange} from '@lib/mtproto/connectionStatus';
 import type {GroupCallId} from '@appManagers/appGroupCallsManager';
+import type {GroupCallPendingInvitesSnapshot} from '@lib/calls/pendingInvites';
 import type {TabManagers} from '@lib/managers';
 import type {GlobalNotifySettingsKey, StateSettings} from '@config/state';
 import type {Progress} from '@lib/appDownloadManager';
 import type {CallId} from '@appManagers/appCallsManager';
 import type {MyDocument} from '@appManagers/appDocsManager';
 import type StoriesCacheType from '@appManagers/utils/stories/cacheType';
+import type {StickerSetType} from '@appManagers/utils/stickers/getStickerSetType';
 import type {StoriesListPosition} from '@appManagers/appStoriesManager';
 import type {ArgumentTypes} from '@types';
 import type {RtmpCallInstance} from '@lib/calls/rtmpCallsController';
@@ -30,6 +32,9 @@ import {NULL_PEER_ID, UserAuth} from '@appManagers/constants';
 import EventListenerBase, {EventListenerListeners} from '@helpers/eventListenerBase';
 import {MOUNT_CLASS_TO} from '@config/debug';
 import MTProtoMessagePort from '@lib/mainWorker/mainMessagePort';
+
+// * the stars that payments which went through held back, by reservation (stores/stars)
+export type FulfilledReservedStars = {[reservationId: string]: number};
 
 export type BroadcastEvents = {
   'chat_full_update': ChatId,
@@ -147,7 +152,7 @@ export type BroadcastEvents = {
   // * `reverted`: a change of the user's own that the server did not take, put back
   'stickers_updated': {type: 'recent' | 'faved', stickers: MyDocument[], reverted?: boolean},
   'stickers_top': Long,
-  'stickers_order': {type: 'masks' | 'emojis' | 'stickers', order: Long[]},
+  'stickers_order': {type: StickerSetType, order: Long[]},
   'sticker_updated': {type: 'recent' | 'faved', document: MyDocument, faved: boolean, limitReached?: boolean},
 
   // * `reverted`: a change of the user's own that the server did not take, put back
@@ -160,6 +165,9 @@ export type BroadcastEvents = {
 
   'contacts_update': UserId,
   'avatar_update': {peerId: PeerId, threadId?: number},
+  // * the peer's photos changed while its main one did not (`avatar_update` says when it did): one of them was
+  // * deleted (a chat's with its message), the public one set or removed
+  'peer_photos_update': {peerId: PeerId},
   'poll_update': {poll: Poll, results: PollResults},
   'poll_vote_restriction': {pollId: Poll['id'], state?: import('@appManagers/utils/polls/pollVoteRestriction').PollVoteRestrictionState},
   'invalidate_participants': ChatId,
@@ -167,6 +175,8 @@ export type BroadcastEvents = {
   'webpage_updated': {id: WebPage.webPage['id'], msgs: {peerId: PeerId, mid: number, isScheduled: boolean}[]},
 
   'connection_status_change': ConnectionStatusChange,
+  // * the server's clock less this device's, in seconds, once it changes
+  'server_time_offset': number,
   'settings_updated': {key: string, value: any, settings: StateSettings},
   'draft_updated': {peerId: PeerId, threadId?: number, monoforumThreadId?: PeerId, draft: MyDraftMessage | undefined, force?: boolean},
 
@@ -211,6 +221,8 @@ export type BroadcastEvents = {
 
   'group_call_update': GroupCall,
   'group_call_participant': {groupCallId: GroupCallId, participant: GroupCallParticipant},
+  // * who a call has invited and is not in it yet, all of them, after every change (lib/calls/pendingInvites.ts)
+  'group_call_pending_invites': GroupCallPendingInvitesSnapshot,
   // 'group_call_video_track_added': {instance: GroupCallInstance}
 
   'call_update': PhoneCall,
@@ -238,7 +250,7 @@ export type BroadcastEvents = {
   'saved_tags': {savedPeerId: PeerId, tags: SavedReactionTag[]},
   'saved_tags_clear': void,
 
-  'stars_balance': {balance: Long, fulfilledReservedStars?: number, ton: boolean},
+  'stars_balance': {balance: Long, fulfilledReservedStars?: FulfilledReservedStars, ton: boolean},
 
   'wallet_status': WalletStatus,
   'wallet_transfer_sent': WalletSentTransfer,
@@ -257,6 +269,8 @@ export type BroadcastEvents = {
   'account_logged_in': {accountNumber: ActiveAccountNumber, userId: UserId},
   // * tab-local: this tab now shows another signed-in account, its mirrors and state already in place
   'account_switched': {from: ActiveAccountNumber, to: ActiveAccountNumber},
+  // * tab-local: `rootScope.managers` answer from stand-ins now (the popup sandbox's), or from the session again
+  'managers_replaced': void,
 
   'resizing_left_sidebar': void,
   'right_sidebar_toggle': boolean,
@@ -279,7 +293,7 @@ export type BroadcastEvents = {
   'saved_music_update': {peerId: PeerId},
   'star_gift_upgrade': {gift: MyStarGift, savedId?: Long, fromMsgId?: number},
 
-  'insufficent_stars_for_message': {messageCount: number, requestId: number, invokeApiArgs: Parameters<ApiManager['invokeApi']>, reservedStars?: number};
+  'insufficent_stars_for_message': {messageCount: number, requestId: number, invokeApiArgs: Parameters<ApiManager['invokeApi']>, reservedStars?: number, reservationId?: string};
 
   'fulfill_repaid_message': {requestId: number},
 

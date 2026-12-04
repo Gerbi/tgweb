@@ -15,8 +15,8 @@ import {useHotReloadGuard} from '@lib/solidjs/hotReloadGuard';
 import {getRichMessageBubbleEdges, isRichMessageFullWidth, isRichMessagePart, richMessageToPage} from '@lib/richMessage';
 import {setRichQuotePage} from '@components/chat/richQuoteSources';
 import cancelEvent from '@helpers/dom/cancelEvent';
-import findUpClassName from '@helpers/dom/findUpClassName';
 import type Chat from '@components/chat/chat';
+import {I18nTsx} from '@helpers/solid/i18n';
 import {
   MessageTextLayoutEvent,
   MessageTextPhase,
@@ -27,18 +27,7 @@ import {
 /** Hydrate a little before the bubble is on screen, so the swap is not visible. */
 const HYDRATION_ROOT_MARGIN = '200px';
 
-/**
- * Whether a click landed inside a rich message's page. The page handles its own media, map and
- * buttons, so the bubble's handlers must leave such a click alone.
- */
-export function isRichMessageTarget(target: EventTarget) {
-  return !!findUpClassName(target, styles.RichMessage);
-}
-
-/** A press inside a button of the page — on its label's custom emoji too — is the button's alone. */
-export function isRichMessageButtonTarget(target: EventTarget) {
-  return !!findUpClassName(target, styles.PageButton);
-}
+export {isRichMessageTarget, isRichMessageButtonTarget, isRichMessageTableTarget} from '@components/chat/bubbles/richMessageTargets';
 
 /**
  * How a rich message meets its bubble, for the bubble to lay out what is around it: whether it starts with
@@ -48,6 +37,8 @@ export function isRichMessageButtonTarget(target: EventTarget) {
  */
 export type RichMessageBubbleLayout = {
   mediaFirst: boolean,
+  // * it takes the whole width there is (a table, a wide block): on a phone the bubble does too
+  fullWidth?: boolean,
   timeSlot?: HTMLElement,
   timeText?: string,
   timeOverMedia?: boolean
@@ -69,7 +60,7 @@ export function RichMessageBubble(props: {
   onBubbleLayout?: (layout: RichMessageBubbleLayout) => void,
   scrollToElement?: (element: HTMLElement) => void
 }) {
-  const {i18n, rootScope} = useHotReloadGuard();
+  const {rootScope} = useHotReloadGuard();
   const [loading, setLoading] = createSignal(false);
   const [optimisticRichMessage, setOptimisticRichMessage] = createSignal<RichMessage>();
   const [canEditChecklists, setCanEditChecklists] = createSignal(false);
@@ -216,6 +207,7 @@ export function RichMessageBubble(props: {
     a.lastMedia === b.lastMedia &&
     a.lastParagraph === b.lastParagraph &&
     a.lastParagraphText === b.lastParagraphText});
+  const isFullWidth = createMemo(() => isRichMessageFullWidth(displayedPage().blocks));
   const [timeSlot, setTimeSlot] = createSignal<{index: number, slot: HTMLElement}>();
   const bubbleEdges: InstantViewBubbleEdges = {
     edges,
@@ -230,6 +222,7 @@ export function RichMessageBubble(props: {
     const report = (layout: RichMessageBubbleLayout) => {
       if(
         reported?.mediaFirst === layout.mediaFirst &&
+        reported.fullWidth === layout.fullWidth &&
         reported.timeSlot === layout.timeSlot &&
         reported.timeText === layout.timeText &&
         reported.timeOverMedia === layout.timeOverMedia
@@ -242,6 +235,7 @@ export function RichMessageBubble(props: {
       const hasSlot = lastParagraph !== -1 && slot?.index === lastParagraph;
       report({
         mediaFirst: firstMedia !== -1,
+        fullWidth: isFullWidth(),
         timeSlot: hasSlot ? slot.slot : undefined,
         timeText: hasSlot ? lastParagraphText : undefined,
         timeOverMedia: lastMedia !== -1
@@ -319,7 +313,7 @@ export function RichMessageBubble(props: {
       }}
       class={styles.RichMessageWrapper}
       classList={{
-        [styles.RichMessageWrapperFull]: isRichMessageFullWidth(displayedPage().blocks),
+        [styles.RichMessageWrapperFull]: isFullWidth(),
         [styles.RichMessageWrapperTextFirst]: edges().firstText !== -1,
         [styles.RichMessageWrapperMediaFirst]: edges().firstMedia !== -1,
         [styles.RichMessageWrapperMediaLast]: edges().lastMedia !== -1
@@ -357,11 +351,13 @@ export function RichMessageBubble(props: {
         <button
           type="button"
           class={styles.RichMessageMore}
+          // * pressed and hovered as a link in text is (linkPress)
+          data-text-link
           disabled={loading() || navigationDisabled()}
           aria-disabled={navigationDisabled()}
           onClick={openFull}
         >
-          {loading() ? i18n('Loading') : i18n('Chat.Message.Ad.ReadMore')}
+          <I18nTsx key={loading() ? 'Loading' : 'Chat.Message.Ad.ReadMore'} />
         </button>
       </Show>
     </div>

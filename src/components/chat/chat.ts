@@ -45,7 +45,7 @@ import {useFullPeer, type PeerFull} from '@stores/fullPeers';
 import {useAppConfig, useAppState} from '@stores/appState';
 import callbackify from '@helpers/callbackify';
 import useIsNightTheme from '@hooks/useIsNightTheme';
-import useStars, {setReservedStars} from '@stores/stars';
+import useStars, {releaseReservedStars, reserveStars} from '@stores/stars';
 import {getPendingPaidReactionKey, PENDING_PAID_REACTION_SENT_ABORT_REASON, PENDING_PAID_REACTIONS} from '@components/chat/reactions';
 import showUndoablePaidTooltip, {paidReactionLangKeys} from '@components/chat/undoablePaidTooltip';
 import namedPromises from '@helpers/namedPromises';
@@ -307,6 +307,7 @@ export default class Chat extends EventListenerBase<{
 
   private chatInputSurplusPx = 0;
   private chatInputKeyboardPx = 0;
+  private chatInputUnderPx = {keyboard: 0, emoticons: 0};
   // * a history on its way with the room under it (`moveBottomRoom`), laid out where it goes by this
   private bottomRoomFinish: {[kind in 'keyboard' | 'panel']?: () => void} = {};
   private inputSurplusPx = 0;
@@ -354,16 +355,19 @@ export default class Chat extends EventListenerBase<{
   }
 
   /**
-   * The bot keyboard under the input (`ReplyKeyboard`), with the gap above it: the history leaves that much room
-   * under itself, and the boxes laid out against the input (`--chat-input-keyboard-height`) stand that much
-   * higher. Kept apart from the surplus, which the corner buttons also read - they stand on the input's container
-   * and go with it by themselves.
+   * What stands under the input (the bot keyboard, `ReplyKeyboard`, or the emoji panel on a phone), with the gap above
+   * it: the history leaves that much room under itself, and the boxes laid out against the input
+   * (`--chat-input-keyboard-height`) stand that much higher. Kept apart from the surplus, which the corner buttons also
+   * read - they stand on the input's container and go with it by themselves. Each of the two tells its own height:
+   * one takes the other's place, and comes or goes in its own time.
    *
    * With `duration` (full animations) a history at its end goes up or down with the input, in the keyboard's
    * time and curve, as the input does (`moveBottomRoom`).
    */
-  public setChatInputKeyboardHeight(height: number, duration?: number) {
+  public setChatInputKeyboardHeight(height: number, duration?: number, under: keyof Chat['chatInputUnderPx'] = 'keyboard') {
     this.bottomRoomFinish.keyboard?.();
+    this.chatInputUnderPx[under] = height;
+    height = this.chatInputUnderPx.keyboard + this.chatInputUnderPx.emoticons;
     const delta = height - this.chatInputKeyboardPx;
     if(!delta) return;
     this.chatInputKeyboardPx = height;
@@ -371,6 +375,18 @@ export default class Chat extends EventListenerBase<{
       this.recomputePaddings(true);
       this.setChatInputRuleProperty('--chat-input-keyboard-height', height);
     }, duration);
+  }
+
+  /**
+   * One under the input takes the other's place at once (the emoji panel opened over the bot keyboard, or the keyboard
+   * coming over the panel): the room under the input stays as it is, now `to`'s, for it to grow or shrink from there
+   * in its own time. Returns the room it takes over.
+   */
+  public handOverChatInputRoom(to: keyof Chat['chatInputUnderPx']) {
+    const from = to === 'keyboard' ? 'emoticons' : 'keyboard';
+    const px = this.chatInputUnderPx[to] += this.chatInputUnderPx[from];
+    this.chatInputUnderPx[from] = 0;
+    return px;
   }
 
   /**
@@ -1271,6 +1287,12 @@ export default class Chat extends EventListenerBase<{
     this.selection?.cleanup(); // TODO: REFACTOR !!!!!!
   }
 
+  // * a hashtag looked up in "My Messages" or "Public Posts": the list holds other chats' messages, each of its own chat,
+  // * and the open chat's number for one of them is another message, or none
+  public get isOtherChatsSearch() {
+    return !!this.hashtagType && this.hashtagType !== 'this';
+  }
+
   public get requestHistoryOptionsPart(): RequestHistoryOptions {
     const options: RequestHistoryOptions = {
       peerId: this.peerId,
@@ -1283,7 +1305,7 @@ export default class Chat extends EventListenerBase<{
       options[key] = this[key];
     });
 
-    if(this.hashtagType && this.hashtagType !== 'this') {
+    if(this.isOtherChatsSearch) {
       options.peerId = NULL_PEER_ID;
       options.threadId = undefined;
       options.monoforumThreadId = undefined;
@@ -1690,6 +1712,14 @@ export default class Chat extends EventListenerBase<{
     return this.managers.appMessagesManager.canSendToPeer(this.peerId, this.threadId, action);
   }
 
+  /**
+   * Whether a reply can be typed right here: the right to send is not enough while the input asks to join
+   * first (a group the user is not in) - a reply from such a chat goes to another chat instead
+   */
+  public async canReplyHere() {
+    return !this.input.getJoinButtonType() && await this.canSend();
+  }
+
   public isStartButtonNeeded() {
     return Promise.all([
       this.managers.appPeersManager.isBot(this.peerId),
@@ -1844,8 +1874,14 @@ export default class Chat extends EventListenerBase<{
       const key = getPendingPaidReactionKey(options.message as Message.message);
       let pending = PENDING_PAID_REACTIONS.get(key);
       const hadPending = !!pending;
-      const requiredStars = (pending ? pending.count() : 0) + count;
-      if(+this.stars() < requiredStars) {
+      // * every call's stars leave as one request: a call that does not say whom it is sent as (a tap on the star)
+      // * keeps what an earlier one (the popup) chose, as Telegram Desktop's scheduleSendPaid does
+      if(pending && options.sendAsPeerId === undefined) {
+        options = {...options, sendAsPeerId: pending.sendAsPeerId};
+      }
+
+      // * the taps waiting to be sent are held back already: stars() is the balance less them
+      if(+this.stars() < count) {
         if(pending) {
           pending.abortController.abort();
         }
@@ -1873,7 +1909,7 @@ export default class Chat extends EventListenerBase<{
           PENDING_PAID_REACTIONS.delete(key);
 
           if(abortController.signal.reason !== PENDING_PAID_REACTION_SENT_ABORT_REASON) {
-            setReservedStars((reservedStars) => reservedStars - pending.count());
+            releaseReservedStars(pending.reservationId);
           }
 
           rootScope.dispatchEventSingle('messages_reactions', [{
@@ -1895,6 +1931,7 @@ export default class Chat extends EventListenerBase<{
         clearTimeout(pending.sendTimeout);
       }
 
+      pending.sendAsPeerId = options.sendAsPeerId;
       pending.setCount((_count) => _count + count);
       pending.setSendTime(Date.now() + SEND_PAID_WITH_STARS_DELAY);
       pending.sendTimeout = window.setTimeout(() => {
@@ -1902,11 +1939,12 @@ export default class Chat extends EventListenerBase<{
         pending.abortController.abort(PENDING_PAID_REACTION_SENT_ABORT_REASON);
         this.managers.appReactionsManager.sendReaction({
           ...options,
-          count
+          count,
+          reservationId: pending.reservationId
         });
       }, SEND_PAID_WITH_STARS_DELAY);
 
-      setReservedStars((reservedStars) => reservedStars + count);
+      pending.reservationId = reserveStars(count, pending.reservationId);
 
       if(!hadPending) {
         showUndoablePaidTooltip({

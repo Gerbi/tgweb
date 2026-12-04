@@ -33,7 +33,8 @@ import {orderedListCounterStyle, orderedListItemStyle} from '@components/instant
 import {canonicalOrderedListType, getOrderedListTypePresentation, orderedListValues} from '@lib/richTextProcessor/orderedList';
 import wrapRichText, {makeQuoteCollapsable} from '@lib/richTextProcessor/wrapRichText';
 import classNames from '@helpers/string/classNames';
-import {isWebPageUrl} from '@lib/richTextProcessor/matchUrlProtocol';
+import {tryDecodeURIComponent} from '@helpers/string/parseUriParams';
+import {addSameOriginForForeignPage, isWebPageUrl} from '@lib/richTextProcessor/matchUrlProtocol';
 import {IconTsx} from '@components/iconTsx';
 import GenericTable, {GenericTableCell, GenericTableRow} from '@components/genericTable';
 import {SolidJSHotReloadGuardContextValue, useHotReloadGuard} from '@lib/solidjs/hotReloadGuard';
@@ -176,6 +177,16 @@ export type InstantViewBubbleEdges = {
 
 const InstantViewContext = createContext<InstantViewContextValue>();
 
+// a fragment comes percent-encoded from a URL, the anchor's name is as the page wrote it
+function getAnchorElement(anchorPrefix: string, hash: string) {
+  const name = hash.slice(1);
+  const element = document.getElementById(anchorPrefix + name);
+  if(element) return element;
+
+  const decoded = tryDecodeURIComponent(name);
+  return decoded !== name ? document.getElementById(anchorPrefix + decoded) : null;
+}
+
 // Match in-page fragment URLs: `#x` (raw markdown) or `<protocol>://#x`
 // (after wrapUrl prepends the missing scheme to a bare fragment).
 const FRAGMENT_HREF_RE = /^(?:[a-z]+:\/\/)?(#[^#?]+)$/i;
@@ -192,10 +203,6 @@ const EMBED_SANDBOX_ATTRIBUTES = [
   'allow-popups-to-escape-sandbox', // links inside the embed must open as normal pages
   'allow-forms'
 ].join(' ');
-
-// A cross-origin `url` embed already loads under the provider's own origin, so keeping it
-// costs nothing here and preserves the provider's cookies and storage.
-const EMBED_URL_SANDBOX_ATTRIBUTES = EMBED_SANDBOX_ATTRIBUTES + ' allow-same-origin';
 
 // A page's anchors are ids in the document, which every rich message of the chat shares: each page
 // prefixes its own with a number no other page has, ended by a `-` a number never holds, so no
@@ -242,17 +249,10 @@ function getEmbedSandbox(html: string, url: string) {
     return EMBED_SANDBOX_ATTRIBUTES;
   }
 
-  let isCrossOrigin: boolean;
-  try {
-    // * an origin of "null" (`javascript:`, `data:`) is not another site's: such a frame runs as this one
-    const parsed = new URL(url, location.href);
-    isCrossOrigin = isWebPageUrl(parsed) && parsed.origin !== location.origin;
-  } catch(err) {
-    isCrossOrigin = false;
-  }
-
-  // a same-origin frame with allow-same-origin can reach into the parent and lift its own sandbox
-  return isCrossOrigin ? EMBED_URL_SANDBOX_ATTRIBUTES : EMBED_SANDBOX_ATTRIBUTES;
+  // A cross-origin `url` embed already loads under the provider's own origin, so keeping it costs nothing here and
+  // preserves the provider's cookies and storage; a same-origin frame with allow-same-origin can reach into the
+  // parent and lift its own sandbox
+  return addSameOriginForForeignPage(EMBED_SANDBOX_ATTRIBUTES, url);
 }
 
 function hasDisabledNavigation(context: InstantViewContextValue) {
@@ -280,7 +280,7 @@ function onClick(context: InstantViewContextValue, e: MouseEvent) {
     const m = href.match(FRAGMENT_HREF_RE);
     if(m) {
       cancelEvent(e);
-      const target = document.getElementById(context.anchorPrefix + m[1].slice(1));
+      const target = getAnchorElement(context.anchorPrefix, m[1]);
       if(target?.classList.contains('tg-reference')) {
         const textElement = document.createDocumentFragment();
         textElement.append(...Array.from(target.childNodes, (node) => node.cloneNode(true)));
@@ -365,7 +365,7 @@ export function InstantViewBlocks(props: {
         return;
       }
 
-      const element = document.getElementById(value.anchorPrefix + anchor.slice(1)) as HTMLElement;
+      const element = getAnchorElement(value.anchorPrefix, anchor) as HTMLElement;
       if(!element) {
         return;
       }
@@ -486,7 +486,7 @@ export function InstantView(props: {
         return;
       }
 
-      const element = document.getElementById(value.anchorPrefix + anchor.slice(1)) as HTMLElement;
+      const element = getAnchorElement(value.anchorPrefix, anchor) as HTMLElement;
       if(!element) {
         return;
       }
@@ -752,8 +752,9 @@ function prepareMediaForViewer(
   });
 }
 
+// a block may name a photo or a video the page does not carry: there is nothing of it to open
 function getMediaItemsInDomOrder(context: InstantViewContextValue) {
-  return context.media.slice().sort((left, right) => {
+  return context.media.filter((item) => item.media).sort((left, right) => {
     if(left.ref === right.ref) return 0;
     const position = left.ref.compareDocumentPosition(right.ref);
     if(position & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
@@ -1601,6 +1602,9 @@ function Block(props: {
             !hasDisabledNavigation(context) && 'hover-effect',
             'text-bold'
           )}
+          // the name is a press target of the chat's own (a bubble opens the peer of any `.peer-title` in it), past
+          // the handler below: while navigation is held back the block takes no press at all
+          style={hasDisabledNavigation(context) ? {'pointer-events': 'none'} : undefined}
           onClick={() => {
             if(hasDisabledNavigation(context)) return;
             collapse();
@@ -1641,6 +1645,16 @@ function Block(props: {
     case 'pageBlockTable': {
       const rowViews = new WeakMap<PageTableRow, GenericTableRow>();
       const cellViews = new WeakMap<PageTableCell, GenericTableCell>();
+      // * where each cell stands, read off the table once for all the cells: each looking for itself in the whole table
+      // * would make asking them all (a jump to a quote, a copy of a selection) the square of their number
+      const cellPositions = createMemo(() => {
+        const positions = new Map<PageTableCell, string>();
+        if(!props.path) return positions;
+        block.rows.forEach((row, rowIndex) => row.cells.forEach((cell, cellIndex) => {
+          if(!positions.has(cell)) positions.set(cell, `${rowIndex},${cellIndex}`);
+        }));
+        return positions;
+      });
       const getCellView = (cell: PageTableCell) => {
         let view = cellViews.get(cell);
         if(view) return view;
@@ -1651,10 +1665,7 @@ function Block(props: {
           renderContent: () => cell.text ? (
             <RichTextRenderer
               text={cell.text}
-              quote={props.path && (() => {
-                const row = block.rows.findIndex((row) => row.cells.includes(cell));
-                return getRichQuoteNodeId(props.path, `cell:${row},${block.rows[row]?.cells.indexOf(cell)}`);
-              })}
+              quote={props.path && (() => getRichQuoteNodeId(props.path, `cell:${cellPositions().get(cell)}`))}
             />
           ) : undefined,
           get header() {
@@ -2148,8 +2159,13 @@ function BlockLatex(props: {source: string}) {
   );
 }
 
-function getInstantViewRichTextOptions(context: InstantViewContextValue) {
-  const options = context.richTextOptions;
+/**
+ * @param noLinks the text is a control's label: its links and buttons are drawn as their text. They are not links
+ * the host holds back, so it is not told of them.
+ */
+function getInstantViewRichTextOptions(context: InstantViewContextValue, noLinks?: boolean) {
+  let options = context.richTextOptions;
+  if(noLinks) options = {...options, noLinks, onEntitiesDisabled: undefined};
   return {
     ...options,
     disabledEntities: getInstantViewDisabledEntities(options),
@@ -2253,6 +2269,23 @@ function getPageButtonTextColor(context: InstantViewContextValue, background?: B
 }
 
 /**
+ * A canvas is a layer of its own for the compositor, which goes over every one of them at each change on the
+ * screen: a message of thousands of buttons with a canvas each holds the tab for seconds every time, and a few
+ * such messages do it as surely as one. So the buttons of every page in the tab hold this many between them, as
+ * they are drawn; the emoji of a button past that are drawn on the text's canvas, in the text's colour.
+ */
+const MAX_BUTTON_EMOJI_CANVASES = 200;
+let buttonEmojiCanvases = 0;
+
+/** A canvas for a button's emoji while the tab has one to give, given back with `middleware`. */
+function takeButtonEmojiCanvas(middleware: Middleware) {
+  if(!middleware || buttonEmojiCanvases >= MAX_BUTTON_EMOJI_CANVASES) return false;
+  ++buttonEmojiCanvases;
+  middleware.onDestroy(() => --buttonEmojiCanvases);
+  return true;
+}
+
+/**
  * A button inside the text is drawn with it, and wrapRichText asks for its canvas (see the option):
  * one of its own, laid over it, when the text's cannot draw its emoji as the button shows its label -
  * in another colour, or dimmed with a disabled button.
@@ -2266,6 +2299,7 @@ function createInlineButtonEmojiRenderer(
   if(!button) return;
   const textColor = getPageButtonTextColor(context, getButtonBackground(button.style));
   if(textColor === context.customEmojiRenderer.textColor() && !isPageButtonDisabled(context, button)) return;
+  if(!takeButtonEmojiCanvas(middleware)) return;
   const renderer = CustomEmojiRendererElement.create({textColor, middleware, renderNonSticker: true});
   element.prepend(renderer);
   return renderer;
@@ -2286,6 +2320,7 @@ function PageButtonRow(props: {block: PageBlock.pageBlockButtonRow}) {
 // button as it is now.
 function PageButtonView(props: {button: PageButton}) {
   const context = useContext(InstantViewContext);
+  const blockEmojiRenderer = useContext(BlockEmojiRendererContext);
   const disabled = createMemo(() => isPageButtonDisabled(context, props.button));
   // a link button is a link: opening it takes the same path as a link in the text
   const anchor = createMemo(() => {
@@ -2296,11 +2331,13 @@ function PageButtonView(props: {button: PageButton}) {
   const textColor = createMemo(() => getPageButtonTextColor(context, getButtonBackground(props.button.style)));
 
   // the label's custom emoji are drawn in the button, so they take its colour and dim with it; the
-  // canvas is made the first time the label has any
+  // canvas is made the first time the label has any, while the tab has one to give - the row's (or the
+  // page's) draws them otherwise, as a text's
   const middleware = createMiddleware().get();
   let label: HTMLElement, emojiRenderer: CustomEmojiRendererElement, element: HTMLElement;
   const getEmojiRenderer = () => {
     if(!emojiRenderer) {
+      if(!takeButtonEmojiCanvas(middleware)) return blockEmojiRenderer?.() || context.customEmojiRenderer;
       emojiRenderer = CustomEmojiRendererElement.create({textColor: untrack(textColor), middleware, renderNonSticker: true});
       label.prepend(emojiRenderer);
     }
@@ -2348,7 +2385,9 @@ function PageButtonView(props: {button: PageButton}) {
         }}
         class={styles.PageButtonLabel}
       >
-        <RichTextRenderer text={props.button.text} customEmojiRenderer={getEmojiRenderer} />
+        {/* a label holds no link of its own: the button takes the press, and its one line, cut where the button ends,
+            would not show where such a link goes - a bot keyboard's label has none either */}
+        <RichTextRenderer text={props.button.text} customEmojiRenderer={getEmojiRenderer} noLinks />
       </span>
       <Show when={icon()}>
         {(icon) => <IconTsx icon={icon().icon} class={classNames(...icon().iconClasses)} />}
@@ -2395,8 +2434,16 @@ function wireInlinePageButtons(context: InstantViewContextValue, fragment: Docum
   });
 }
 
-/** @param quote which text of a rich message it is (`getRichQuoteNodeId`), when a quote can take it */
-function RichTextRenderer(props: {text: RichText, customEmojiRenderer?: () => CustomEmojiRendererElement, quote?: () => string}) {
+/**
+ * @param quote which text of a rich message it is (`getRichQuoteNodeId`), when a quote can take it
+ * @param noLinks the text is a control's label (getInstantViewRichTextOptions)
+ */
+function RichTextRenderer(props: {
+  text: RichText,
+  customEmojiRenderer?: () => CustomEmojiRendererElement,
+  quote?: () => string,
+  noLinks?: boolean
+}) {
   const context = useContext(InstantViewContext);
   const blockEmojiRenderer = useContext(BlockEmojiRendererContext);
   const value = createMemo(() => {
@@ -2419,13 +2466,14 @@ function RichTextRenderer(props: {text: RichText, customEmojiRenderer?: () => Cu
   const richTextOptions = createMemo(() => {
     const customEmojiRenderer = hasCustomEmoji() && (props.customEmojiRenderer || blockEmojiRenderer)?.();
     return {
-      ...getInstantViewRichTextOptions(context),
+      ...getInstantViewRichTextOptions(context, props.noLinks),
       ...(customEmojiRenderer && {customEmojiRenderer})
     };
   });
   const effectivePhase = createMemo(() => (
     context.revealCoordinator?.phase() ?? context.phase
   ));
+  let textElement: HTMLElement;
 
   const processFragment = (
     fragment: DocumentFragment,
@@ -2446,7 +2494,15 @@ function RichTextRenderer(props: {text: RichText, customEmojiRenderer?: () => Cu
     });
     // Inline math markers (`$x$`) are carried as plain-text base64 by the parser. Decode them into
     // spans before insertion; streaming stays raw and the final render lets Temml typeset them.
-    return hydrateInlineMath(fragment, middleware, typesetMath);
+    // a formula typeset after the text's resources were ready (it waited for the page's formula budget) lays it out
+    // again
+    return hydrateInlineMath(fragment, middleware, typesetMath, () => middleware() && context.onTextLayout?.({
+      element: textElement,
+      sourceRevision: context.sourceRevision,
+      phase: untrack(effectivePhase),
+      reason: 'resources-ready',
+      renderMode: 'replace'
+    }));
   };
   const processFinalFragment = (fragment: DocumentFragment, middleware: Middleware) => (
     processFragment(fragment, middleware, true)
@@ -2471,7 +2527,10 @@ function RichTextRenderer(props: {text: RichText, customEmojiRenderer?: () => Cu
       processFragment={selectedProcessFragment()}
       processFragmentMode="chunk"
       onLayout={context.onTextLayout}
-      onElement={(element) => props.quote && setRichQuoteSource(element, () => props.quote())}
+      onElement={(element) => {
+        textElement = element;
+        if(props.quote) setRichQuoteSource(element, () => props.quote());
+      }}
     />
   );
 }

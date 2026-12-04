@@ -9,11 +9,14 @@
 import type {
   WalletTransaction,
   AiComposeToneExample,
+  BotInlineResult,
   Chat,
   Dialog,
   Document,
   HelpPremiumPromo,
+  InlineQueryPeerType,
   Message,
+  MessagesPreparedInlineMessage,
   PaymentRequestedInfo,
   PaymentsPaymentForm,
   PaymentsValidatedRequestedInfo,
@@ -273,6 +276,21 @@ export const webPage: WebPage.webPage = {
   title: 'Telegram Messenger',
   description: 'Fast. Secure. Powerful.'
 };
+
+/** A message a mini app prepared for the user to share, as `messages.getPreparedInlineMessage` returns it */
+export function makePreparedInlineMessage(
+  result: Partial<BotInlineResult.botInlineResult> & Pick<BotInlineResult.botInlineResult, 'send_message'>,
+  peerTypes: InlineQueryPeerType[] = [{_: 'inlineQueryPeerTypePM'}]
+): MessagesPreparedInlineMessage.messagesPreparedInlineMessage {
+  return {
+    _: 'messages.preparedInlineMessage',
+    query_id: '1',
+    result: {_: 'botInlineResult', id: '1', type: 'article', ...result},
+    peer_types: peerTypes,
+    cache_time: 300,
+    users: []
+  };
+}
 
 /**
  * A static-sticker document. Nothing can download it here, so it renders as its placeholder — which
@@ -752,6 +770,7 @@ export function walletSandboxManagers(options: {
       appWalletManager: {
         getStatus: () => status,
         getCachedStatus: () => status,
+        getRememberedStatus: () => status,
         getTransactions: () => ({_: 'wallet.transactions', pFlags: {}, balance: status.state?.balance, transactions: list, chats: [] as any[], users: [] as any[]}),
         getTransactionsByIds: (ids: string[]) => ({_: 'wallet.transactions', pFlags: {}, transactions: list.filter((item) => ids.includes(item.id)), chats: [] as any[], users: [] as any[]}),
         getTransactionsByMsgHash: () => ({_: 'wallet.transactions', pFlags: {}, transactions: [] as WalletTransaction[], chats: [] as any[], users: [] as any[]}),

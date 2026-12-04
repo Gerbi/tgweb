@@ -59,6 +59,8 @@ export default class AppStorage<
   private keysToSet: Set<keyof Storage>;
   private saveThrottled: () => void;
   private saveDeferred: CancellablePromise<void>;
+  // * the last writes handed to the database: done once they are on the disk (`whenSaved`)
+  private saved: Promise<unknown>;
 
   private keysToDelete: Set<keyof Storage>;
   private deleteThrottled: () => void;
@@ -179,7 +181,7 @@ export default class AppStorage<
         } */
 
         const storage = await this.getStorage();
-        storage.save(keys, values);
+        this.saved = this.write(storage, keys, values);
         // console.log('setItem: have set', key/* , value */);
       } catch(e) {
         // this.useCS = false;
@@ -323,6 +325,20 @@ export default class AppStorage<
     //   this.log.error(message);
     //   throw new Error(message);
     // }
+  }
+
+  // * what is set, onto the disk
+  protected write(storage: StorageLayer, keys: string[], values: any[]): Promise<unknown> {
+    return storage.save(keys, values);
+  }
+
+  /**
+   * Once what was set so far is written: `set` answers once it is handed to the database, and a thread that closes
+   * before the database has it on the disk loses it
+   */
+  public async whenSaved() {
+    if(this.keysToSet.size) await this.saveDeferred;
+    await this.saved;
   }
 
   public set(obj: Partial<Storage>, onlyLocal = false) {
@@ -483,13 +499,18 @@ export default class AppStorage<
       this.storage = encryptedStorage;
     } else {
       await encryptedStorage.ensureLoaded();
-      const entries = await encryptedStorage.getAllEntries();
+      // * a store that cannot be read even now (`getAllEntries` refuses to pass it for an empty one) is left alone
+      // * rather than wiped, and the store goes on in the clear all the same: what is written from now on is kept
+      const entries = await encryptedStorage.getAllEntries().catch((err) => {
+        this.log.error('toggle decrypted read error', err);
+        return undefined as IDBStorage.Entries;
+      });
 
-      if(entries.length) {
+      if(entries?.length) {
         await plainStorage.save(entries.map((entry) => entry[0] as string), entries.map((entry) => entry[1]));
       }
 
-      await encryptedStorage.clear();
+      if(entries) await encryptedStorage.clear();
 
       this.storage = plainStorage;
     }

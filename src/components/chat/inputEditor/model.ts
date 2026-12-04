@@ -4,6 +4,7 @@ import type {Schema} from '@tiptap/pm/model';
 import type {MessageEntity} from '@layer';
 import combineSameEntities from '@lib/richTextProcessor/combineSameEntities';
 import sortEntities from '@lib/richTextProcessor/sortEntities';
+import {SINGLE_EMOJI_REG_EXP} from '@lib/richTextProcessor';
 import {
   CHAT_TABLE_TITLE_NODE_NAME,
   CHAT_TABLE_WRAPPER_NODE_NAME
@@ -11,6 +12,7 @@ import {
 import {listItemMarkers} from '@components/chat/inputEditor/orderedList';
 import {getEffectiveCodeBlockLanguage} from '@components/chat/inputEditor/codeLanguage';
 import {PLAIN_MESSAGE_MARK_NAMES, PLAIN_MESSAGE_NODE_NAMES} from '@components/chat/inputEditor/plainSchema';
+import type {TiptapMark} from '@components/chat/inputEditor/types';
 
 type ProseMirrorNode = Editor['state']['doc'];
 type ProseMirrorMark = ProseMirrorNode['marks'][number];
@@ -121,7 +123,7 @@ function normalizeEntities(text: string, entities: MessageEntity[] = []) {
   ));
 }
 
-function entityToMark(entity: MessageEntity): JSONContent['marks'][number] | undefined {
+function entityToMark(entity: MessageEntity): TiptapMark | undefined {
   switch(entity._) {
     case 'messageEntityBold':
       return {type: 'bold'};
@@ -211,9 +213,11 @@ function inlineContent(
   let offset = start;
   while(offset < end) {
     const customEmoji = customEmojiByOffset.get(offset);
-    if(customEmoji && entityEnd(customEmoji) <= end) {
-      const emojiEnd = entityEnd(customEmoji);
-      const emoji = text.slice(offset, emojiEnd);
+    const emojiEnd = customEmoji && entityEnd(customEmoji);
+    const emoji = customEmoji && emojiEnd <= end && text.slice(offset, emojiEnd);
+    // * the field draws a custom emoji as its picture alone: over anything but one emoji it is not one (nor is it to
+    // * the server), and what it covers stays text, in sight
+    if(emoji && SINGLE_EMOJI_REG_EXP.test(emoji)) {
       content.push({
         type: 'customEmoji',
         attrs: {

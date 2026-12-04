@@ -8,6 +8,7 @@ import onQuoteClick from '@helpers/dom/onQuoteClick';
 import {RICH_QUOTE_SOURCE_ATTRIBUTE, getRichQuoteSource} from '@components/chat/richQuoteSources';
 import {getRichQuoteNodes} from '@lib/richQuote';
 import type TelegramWebView from '@components/telegramWebView';
+import {details} from '@/tests/helpers/richText';
 
 type WebViewOptions = ConstructorParameters<typeof TelegramWebView>[0];
 
@@ -47,7 +48,6 @@ beforeAll(async() => {
   vi.stubGlobal('IntersectionObserver', IntersectionObserverMock);
   vi.stubGlobal('ResizeObserver', ResizeObserverMock);
   vi.stubGlobal('CSS', {supports: () => false, escape: (value: string) => value});
-  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/webp;base64,');
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
   vi.doMock('@lib/customEmoji/renderer', () => ({
     CustomEmojiRendererElement: {
@@ -186,12 +186,7 @@ function makePage(paragraph: string, detailsBody: string): Page.page {
     url: '',
     blocks: [
       {_: 'pageBlockParagraph', text: text(paragraph)},
-      {
-        _: 'pageBlockDetails',
-        pFlags: {},
-        title: text('Reasoning'),
-        blocks: [{_: 'pageBlockParagraph', text: text(detailsBody)}]
-      }
+      details(text('Reasoning'), detailsBody)
     ],
     photos: [],
     documents: [],
@@ -477,6 +472,21 @@ describe('InstantViewBlocks streaming updates', () => {
     missingDocument.dispose();
   });
 
+  /** A page that streams in: drawn from a store's `page` and `revision` as they change. */
+  const renderStreamingPage = (state: {page: Page.page, revision: number}) => {
+    const container = document.createElement('div');
+    const dispose = render(() => (
+      <InstantViewBlocks
+        webPageId={1}
+        page={() => state.page}
+        sourceRevision={() => state.revision}
+        openNewPage={() => {}}
+        collapse={() => {}}
+      />
+    ), container);
+    return {container, dispose};
+  };
+
   test('preserves table row and cell owners while cell text streams', async() => {
     const makeTablePage = (tail: string): Page.page => ({
       ...makePage('', ''),
@@ -498,16 +508,7 @@ describe('InstantViewBlocks streaming updates', () => {
       }]
     });
     const [state, setState] = createStore({page: makeTablePage('tail-a'), revision: 1});
-    const container = document.createElement('div');
-    const dispose = render(() => (
-      <InstantViewBlocks
-        webPageId={1}
-        page={() => state.page}
-        sourceRevision={() => state.revision}
-        openNewPage={() => {}}
-        collapse={() => {}}
-      />
-    ), container);
+    const {container, dispose} = renderStreamingPage(state);
     await Promise.resolve();
 
     const rows = Array.from(container.querySelectorAll('tr'));
@@ -526,6 +527,43 @@ describe('InstantViewBlocks streaming updates', () => {
     expect(cells[1].textContent).toBe('tail-b');
     dispose();
   });
+
+  test('gives every table cell its quote id at once, as the table grows too', async() => {
+    // a cell that looked for itself in the whole table made asking every cell for its id (a jump to a quote, a copy)
+    // the square of their number: tens of seconds for a table a message can hold
+    const tablePage = (rows: number, columns: number): Page.page => ({
+      ...makePage('', ''),
+      blocks: [{
+        _: 'pageBlockTable',
+        pFlags: {},
+        title: text('Table'),
+        rows: Array.from({length: rows}, (_, row) => ({
+          _: 'pageTableRow',
+          cells: Array.from({length: columns}, (_, column) => ({_: 'pageTableCell', pFlags: {}, text: text(`${row}:${column}`)}))
+        }))
+      }]
+    });
+    const [state, setState] = createStore({page: tablePage(200, 20), revision: 1});
+    const {container, dispose} = renderStreamingPage(state);
+    await Promise.resolve();
+    const ask = () => [...container.querySelectorAll(`[${RICH_QUOTE_SOURCE_ATTRIBUTE}]`)].map(getRichQuoteSource);
+
+    // the first cell's id is asked alone, the last after all the others: within a budget, not by the cells before
+    const startedAt = performance.now();
+    const ids = ask();
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+    expect(ids).toEqual(getRichQuoteNodes(state.page.blocks).map((node) => node.id));
+    expect(ids).toHaveLength(1 + 200 * 20);
+
+    // a row and a cell more as the table streams in
+    batch(() => {
+      setState('page', reconcile(tablePage(201, 21)));
+      setState('revision', 2);
+    });
+    await Promise.resolve();
+    expect(ask()).toEqual(getRichQuoteNodes(state.page.blocks).map((node) => node.id));
+    dispose();
+  }, 60_000);
 
   test('renders an empty rich page safely and updates it in place', async() => {
     const [state, setState] = createStore({
@@ -1256,13 +1294,11 @@ describe('InstantViewBlocks streaming updates', () => {
     dispose();
   });
 
-  /** Opens the only photo of a page, under `captionText`, in the media viewer: the message it is shown with */
-  async function openCaptionedPhoto(
-    captionText: RichText,
+  /** Opens photo 1 of `page` in the media viewer: the options the viewer was opened with */
+  async function openPagePhoto(
+    page: Page.page,
     richTextOptions?: Parameters<typeof InstantViewBlocks>[0]['richTextOptions']
   ) {
-    const page = makeMediaPage([1]);
-    (page.blocks[0] as PageBlock.pageBlockPhoto).caption = {_: 'pageCaption', text: captionText, credit: {_: 'textEmpty'}};
     const container = document.createElement('div');
     document.body.append(container);
     const dispose = render(() => (
@@ -1280,15 +1316,31 @@ describe('InstantViewBlocks streaming updates', () => {
       await Promise.resolve();
       (container.querySelector('[data-photo-id="1"]') as HTMLElement).click();
       await vi.waitFor(() => expect(instantViewMocks.openMedia).toHaveBeenCalledOnce());
-      const options = instantViewMocks.openMedia.mock.calls[0][0] as {
+      return instantViewMocks.openMedia.mock.calls[0][0] as {
+        index: number,
         message: {message: string, totalEntities?: Array<{_: string}>}
       };
-      return options.message;
     } finally {
       dispose();
       container.remove();
     }
   }
+
+  /** Opens the only photo of a page, under `captionText`, in the media viewer: the message it is shown with */
+  async function openCaptionedPhoto(
+    captionText: RichText,
+    richTextOptions?: Parameters<typeof InstantViewBlocks>[0]['richTextOptions']
+  ) {
+    const page = makeMediaPage([1]);
+    (page.blocks[0] as PageBlock.pageBlockPhoto).caption = {_: 'pageCaption', text: captionText, credit: {_: 'textEmpty'}};
+    return (await openPagePhoto(page, richTextOptions)).message;
+  }
+
+  test('opens the media viewer when a block of the page names a photo the page does not carry', async() => {
+    const page = makeMediaPage([1]);
+    page.blocks.unshift(photoBlock(2));
+    expect((await openPagePhoto(page)).index).toBe(0);
+  });
 
   test('keeps hidden caption links disabled inside the media viewer', async() => {
     const message = await openCaptionedPhoto({

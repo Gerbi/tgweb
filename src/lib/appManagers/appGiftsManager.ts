@@ -1,12 +1,14 @@
 import bigInt from 'big-integer';
-import {InputCheckPasswordSRP, InputSavedStarGift, Message, MessageAction, PaymentsGetSavedStarGifts, PremiumGiftCodeOption, SavedStarGift, StarGift, StarGiftAttribute, StarGiftAttributeId, StarGiftUpgradePrice, StarsAmount, WebPageAttribute} from '@layer';
+import {InputCheckPasswordSRP, InputPeer, InputSavedStarGift, Message, MessageAction, PaymentsGetSavedStarGifts, PremiumGiftCodeOption, SavedStarGift, StarGift, StarGiftAttribute, StarGiftAttributeId, StarGiftUpgradePrice, StarsAmount, WebPageAttribute} from '@layer';
 import {STARS_CURRENCY} from '@appManagers/constants';
 import {MyDocument} from '@appManagers/appDocsManager';
 import {AppManager} from '@appManagers/manager';
 import getPeerId from '@appManagers/utils/peers/getPeerId';
+import getStarGiftChannelPeerId from '@appManagers/utils/gifts/getStarGiftChannelPeerId';
 import {nanotonToJsNumber} from '@helpers/nanoton';
 import {inputStarGiftEquals} from '@appManagers/utils/gifts/inputStarGiftEquals';
 import getUniqueGiftAttributes from '@appManagers/utils/gifts/getUniqueGiftAttributes';
+import getWornGiftSlug from '@appManagers/utils/gifts/getWornGiftSlug';
 import {randomLong} from '@helpers/random';
 import createSerializedQueue, {SerializedQueue} from '@helpers/createSerializedQueue';
 import noop from '@helpers/noop';
@@ -107,7 +109,6 @@ function mapPremiumOptions(premiumOptions: PremiumGiftCodeOption.premiumGiftCode
 export default class AppGiftsManager extends AppManager {
   private cachedStarGiftOptions?: MyStarGift[];
   private cachedStarGiftOptionsHash = 0;
-  private wearingGiftSlug?: string | null;
   /** a peer's settings of its gifts the screens show before the server takes them, by `${setting}_${peerId}` (`write`) */
   private writeQueues = new Map<string, SerializedQueue>();
   /** how many of those writes have been answered, by the same key (`getReadKey`) */
@@ -142,30 +143,23 @@ export default class AppGiftsManager extends AppManager {
             break;
           }
         }
-      },
-      updateUserEmojiStatus: (upd) => {
-        if(upd.user_id !== this.rootScope.myId) return;
-
-        if(this.wearingGiftSlug) {
-          this.rootScope.dispatchEvent('star_gift_update', {input: {_: 'inputSavedStarGiftSlug', slug: this.wearingGiftSlug}, wearing: false});
-        }
-
-        if(upd.emoji_status._ === 'emojiStatusCollectible') {
-          this.wearingGiftSlug = upd.emoji_status.slug;
-          this.rootScope.dispatchEvent('star_gift_update', {input: {_: 'inputSavedStarGiftSlug', slug: this.wearingGiftSlug}, wearing: true});
-        } else {
-          this.wearingGiftSlug = null;
-        }
       }
     })
   }
 
-  private async ensureHaveWearingGiftSlug() {
-    if(this.wearingGiftSlug === undefined) {
-      const self = this.appUsersManager.getSelf();
-      if(!self) return
-      this.wearingGiftSlug = self.emoji_status?._ === 'emojiStatusCollectible' ? self.emoji_status.slug : null;
+  /**
+   * The gift the signed-in user wears as their emoji status changed - by an update, or by running out (told by the
+   * users manager, which keeps the status)
+   */
+  public onSelfWornGiftChanged(fromSlug: string | undefined, toSlug: string | undefined) {
+    const tell = (slug: string | undefined, wearing: boolean) => {
+      if(slug) {
+        this.rootScope.dispatchEvent('star_gift_update', {input: {_: 'inputSavedStarGiftSlug', slug}, wearing});
+      }
     };
+
+    tell(fromSlug, false);
+    tell(toSlug, true);
   }
 
   public wrapGift(gift: StarGift): MyStarGift {
@@ -213,7 +207,7 @@ export default class AppGiftsManager extends AppManager {
         resellOnlyTon: gift.pFlags.resale_ton_only,
         ownerId: getPeerId(gift.owner_id),
         input: {_:'inputSavedStarGiftSlug', slug: gift.slug},
-        isWearing: gift.slug === this.wearingGiftSlug
+        isWearing: gift.slug === getWornGiftSlug(this.appUsersManager.getSelf()?.emoji_status)
       };
     }
   }
@@ -223,7 +217,13 @@ export default class AppGiftsManager extends AppManager {
     const gift = action.gift;
     const baseWrap = this.wrapGift(action.gift);
 
-    const isIncomingGift = action._ === 'messageActionStarGiftUnique' && action.pFlags.upgrade ? !!message.pFlags.out : !message.pFlags.out;
+    // * a gift to a channel, told to its admin in the chat with Telegram: the action names the sender, the channel and
+    // * the gift's place among the channel's (tdesktop: channelFrom, channelSavedId). It is the channel's gift, as the
+    // * channel's profile lists it - never the user's, nor one from the chat the notice sits in
+    const channelPeerId = getStarGiftChannelPeerId(action);
+    const isChannelGift = !!channelPeerId;
+    const isIncomingGift = isChannelGift ? false :
+      action._ === 'messageActionStarGiftUnique' && action.pFlags.upgrade ? !!message.pFlags.out : !message.pFlags.out;
 
     const saved: SavedStarGift.savedStarGift = {
       _: 'savedStarGift',
@@ -234,8 +234,10 @@ export default class AppGiftsManager extends AppManager {
         // layer 229: the buyer of a resold gift chose not to show their name
         name_hidden: action._ === 'messageActionStarGiftUnique' && action.pFlags.name_hidden ? true : undefined
       },
-      from_id: isIncomingGift ? message.peer_id : {_: 'peerUser', user_id: this.rootScope.myId},
-      date: message.date,
+      from_id: isChannelGift ? action.from_id :
+        isIncomingGift ? message.peer_id : {_: 'peerUser', user_id: this.rootScope.myId},
+      // * a date of the server's, as the saved gifts' list has it: the message's is moved into the device's time
+      date: this.timeManager.toServerTime(message.date),
       gift,
       // layer 229 lets a resale carry its own message; otherwise the gift's original one stands
       message: action._ === 'messageActionStarGift' ?
@@ -253,7 +255,7 @@ export default class AppGiftsManager extends AppManager {
     };
 
     if(!baseWrap.ownerId) {
-      baseWrap.ownerId = isIncomingGift ? this.rootScope.myId : message.peerId;
+      baseWrap.ownerId = isChannelGift ? channelPeerId : isIncomingGift ? this.rootScope.myId : message.peerId;
     }
 
     return {
@@ -263,11 +265,18 @@ export default class AppGiftsManager extends AppManager {
       isUpgraded: action._ === 'messageActionStarGiftUnique' || Boolean(action.pFlags.upgraded),
       isUpgradedBySender: action._ === 'messageActionStarGift' && action.upgrade_stars !== undefined,
       saved,
-      input: {
+      input: isChannelGift ? (action.saved_id !== undefined ?
+        this.makeChatGiftInput(this.appPeersManager.getInputPeerById(channelPeerId), action.saved_id) :
+        undefined) : {
         _: 'inputSavedStarGiftUser',
         msg_id: saved.msg_id
       }
     };
+  }
+
+  // * a gift kept by a channel (or a group), as its profile lists it
+  private makeChatGiftInput(peer: InputPeer, savedId: string | number): InputSavedStarGift.inputSavedStarGiftChat {
+    return {_: 'inputSavedStarGiftChat', peer, saved_id: savedId};
   }
 
   public async wrapGiftFromWebPage(attr: WebPageAttribute.webPageAttributeUniqueStarGift) {
@@ -300,9 +309,6 @@ export default class AppGiftsManager extends AppManager {
   }) {
     // * the settings a page carries as the server has them once their writes on the way are answered
     await this.afterWrites(params.peerId, params.withCollections ? ['notifications', 'collectionsOrder'] : ['notifications']);
-    if(params.peerId === this.rootScope.myId) {
-      await this.ensureHaveWearingGiftSlug();
-    }
 
     const isUser = params.peerId.isUser();
     const inputPeer = this.appPeersManager.getInputPeerById(params.peerId)
@@ -336,11 +342,7 @@ export default class AppGiftsManager extends AppManager {
         input: isUser ? {
           _: 'inputSavedStarGiftUser',
           msg_id: it.msg_id
-        } : {
-          _: 'inputSavedStarGiftChat',
-          peer: inputPeer,
-          saved_id: it.saved_id
-        },
+        } : this.makeChatGiftInput(inputPeer, it.saved_id),
         isIncoming: params.peerId.isUser() && this.rootScope.myId === params.peerId,
         saved: it
       });
@@ -583,9 +585,13 @@ export default class AppGiftsManager extends AppManager {
     const ret = this.wrapGift(result.gift);
     if(savedResult) {
       this.appPeersManager.saveApiPeers(savedResult);
-      ret.saved = savedResult.gifts[0];
-      if(ret.raw._ === 'starGiftUnique' && !ret.raw.owner_id) {
-        ret.raw.owner_id = {_: 'peerUser', user_id: this.rootScope.myId};
+      // * a saved gift is there only when the gift is among the user's own
+      const saved = savedResult.gifts[0];
+      if(saved) {
+        ret.saved = saved;
+        if(ret.raw._ === 'starGiftUnique' && !ret.raw.owner_id) {
+          ret.raw.owner_id = {_: 'peerUser', user_id: this.rootScope.myId};
+        }
       }
     }
 

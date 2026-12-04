@@ -9,19 +9,19 @@ import {createGlue} from 'widget-sandbox/host/glue';
 import {LIMIT_DEFAULTS} from 'widget-sandbox/shared/protocol';
 import {layoutBudget, mayAllGrid, mayDisplayGrid, widenSelector} from 'widget-sandbox/shared/layout-policy';
 import isCollected from '@/tests/helpers/collectGarbage';
+import {loadShim, shimHost} from '@/tests/helpers/widgetSandboxShim';
+import {ID, limitMessages, renderWidget, type Posted} from '@/tests/helpers/widgetSandboxRenderer';
 import bytesFromWordss from '@helpers/bytes/bytesFromWordss';
 import bytesToBase64 from '@helpers/bytes/bytesToBase64';
+import {skeletonValidator} from '@/tests/helpers/widgetSandboxDepth';
 import {WIDGET_FIXTURES, widgetFixtureFiles} from '@/tests/helpers/widgetFixtures';
+import {pngBytes, pngHeader} from '@/tests/fixtures/png';
 
 /** Bytes as a data: URL's body has them percent-encoded. */
 const percentEncoded = (bytes: ArrayLike<number>) => Array.from(bytes, (b) => '%' + b.toString(16).padStart(2, '0')).join('');
-/** The signature and IHDR of a PNG of `width` × `height`: all a decoder reads before it allocates. */
-const pngBytes = (width: number, height: number) => [
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
-  ...bytesFromWordss(new Uint32Array([width, height])), 8, 6, 0, 0, 0
-];
-/** A PNG claiming `width` × `height`, as a data: URL. */
-const pngHeader = (width: number, height: number) => 'data:image/png;base64,' + bytesToBase64(pngBytes(width, height));
+/** The data: images a fixture's HTML names, each once. */
+const fixtureImageUrls = (file: string) =>
+  new Set(Array.from(fs.readFileSync(file, 'utf8').matchAll(/data:image\/(?:png|jpe?g|gif|webp)[;,][^"')\s`]+/g), ([url]) => url));
 
 const u16le = (n: number) => [n & 255, n >> 8];
 /** A GIF of a `screen` logical screen whose first frame is `frame` ([left, top, width, height]), after `extensions`. */
@@ -115,7 +115,7 @@ describe('a widget\'s data: images (url-policy.ts)', () => {
     const limits = path.join(WIDGET_FIXTURES, 'conformance', 'auto', '19-limits.html');
     for(const file of widgetFixtureFiles()) {
       if(file.startsWith(attacks) || file === limits) continue;
-      for(const [url] of fs.readFileSync(file, 'utf8').matchAll(/data:image\/(?:png|jpe?g|gif|webp)[;,][^"')\s`]+/g)) urls.add(url);
+      for(const url of fixtureImageUrls(file)) urls.add(url);
     }
     // the conformance set's broken image (auto/02-attributes-images-b), which has to fire error
     urls.delete('data:image/png;base64,AAAA');
@@ -309,23 +309,6 @@ describe('the stylesheet caps (validator.ts countCssRules)', () => {
   });
 });
 
-/** What the glue answers the shim's modules, run here outside QuickJS (sandbox/host.ts's `__host`). */
-let onHost: (kind: string, arg?: string) => unknown = () => undefined;
-/** The shim's modules, with the glue's globals they read as they load, and no-op hooks of the sandbox's for its mirror. */
-const loadShim = async() => {
-  const globals = globalThis as any;
-  globals.__host ??= (kind: string, arg?: string) => onHost(kind, arg);
-  globals.__hostBinary ??= (): null => null;
-  const [{Context2D, flushCanvases}, {document}, {setHooks, ensureCreated}, {getComputedStyle}] = await Promise.all([
-    import('widget-sandbox/sandbox/canvas'),
-    import('widget-sandbox/sandbox/dom'),
-    import('widget-sandbox/sandbox/capture'),
-    import('widget-sandbox/sandbox/layout')
-  ]);
-  setHooks({elementCreated() {}, attributeChanged() {}, elementSynced() {}, flushExtra() {}});
-  return {Context2D, flushCanvases, document, ensureCreated, getComputedStyle};
-};
-
 // The cap is on one canvas's commands in a send (4000 under strict), and tweb's shim sends them as several ops when
 // canvases read each other, so that the renderer replays them in the order they were drawn (UPSTREAM.md, item 9).
 describe('one canvas\'s commands in a send (canvas.ts, validator.ts)', () => {
@@ -359,6 +342,188 @@ describe('one canvas\'s commands in a send (canvas.ts, validator.ts)', () => {
     const sent = new Map<number, number>();
     flushCanvases(({id, cmds}) => sent.set(id, (sent.get(id) ?? 0) + cmds.length));
     expect(Math.max(...sent.values())).toBe(4000);
+  });
+});
+
+// A decoder holds a bitmap of an image's full size for every image the page paints, whatever size it is drawn at, so the
+// data: images a widget shows count together, each URL once, and new ones on a rate (UPSTREAM.md, item 15)
+describe('a widget\'s data: images together (validator.ts)', () => {
+  const MEGAPIXEL = 1024 * 1024;
+  /** A 1024² PNG of its own (its header, all the validator reads, and a byte that makes the URL another). */
+  const image = (tag: number) => pngHeader(1024, 1024, tag);
+  const img = (id: number, tag: number) => ({op: 'el', id, tag: 'img', attrs: {src: image(tag)}});
+  const backgroundOf = (tag: number) => `background-image: url(${image(tag)})`;
+  const strict = () => {
+    const validator = new Validator(() => {});
+    validator.setPolicy('strict');
+    let now = 0;
+    validator.setClock(() => now);
+    return {validator, wait: (seconds: number) => now += seconds};
+  };
+  const PAST_THE_CAP = `Image limit exceeded: data: images of ${5 * MEGAPIXEL} pixels together (max ${4 * MEGAPIXEL})`;
+
+  it('counts an image once however many elements show it, and stops the widget past 2048² pixels together', () => {
+    const {validator} = strict();
+    const shown = Array.from({length: 12}, (_, i) => img(2 + i, i % 4));
+    expect(validator.processOps(shown)).toHaveLength(12);
+    expect(validator.stopped).toBeNull();
+    // the attack's first batch: the fifth image stops it, and the batch is refused whole
+    expect(validator.processOps([img(20, 4)])).toEqual([]);
+    expect(validator.stopped).toBe(PAST_THE_CAP);
+  });
+
+  it('lets an image go with the element, the attribute, the inline style or the sheet that showed it', () => {
+    const {validator} = strict();
+    validator.processOps([
+      img(2, 0),
+      {op: 'el', id: 3, tag: 'div', attrs: {style: backgroundOf(1)}},
+      {op: 'el', id: 4, tag: 'div'}, {op: 'style', id: 4, name: 'background-image', value: `url(${image(2)})`},
+      {op: 'el', id: 5, tag: 'style'}, {op: 'text', id: 6, data: `p { ${backgroundOf(3)} }`}, {op: 'ins', parent: 5, id: 6, before: null}
+    ]);
+    expect(validator.stopped).toBeNull();
+    validator.processOps([
+      {op: 'rm', id: 2},
+      {op: 'rattr', id: 3, name: 'style'},
+      // the attribute replaces every inline style property in the renderer
+      {op: 'attr', id: 4, name: 'style', value: 'color: red'},
+      {op: 'data', id: 6, data: 'p { color: red }'}
+    ]);
+    expect(validator.processOps([4, 5, 6, 7].map((tag) => img(10 + tag, tag)))).toHaveLength(4);
+    expect(validator.stopped).toBeNull();
+    validator.processOps([{op: 'style', id: 3, name: 'background-image', value: `url(${image(8)})`}]);
+    expect(validator.stopped).toBe(PAST_THE_CAP);
+  });
+
+  it('counts what the renderer gets: a value refused for its text leaves the image the element shows counted', () => {
+    const {validator} = strict();
+    const cjk = (n: number) => '中'.repeat(n);
+    // a 1 × 1 image with more text than the document has room for
+    const refused = `background-image: url(${pngHeader(1, 1, 0)}); content: "${cjk(300)}"`;
+    validator.processOps([
+      {op: 'text', id: 2, data: cjk(8000)},
+      ...[0, 1, 2].map((tag) => ({op: 'el', id: 10 + tag, tag: 'div', attrs: {style: backgroundOf(tag)}})),
+      {op: 'el', id: 13, tag: 'div', attrs: {style: backgroundOf(3), STYLE: refused}}
+    ]);
+    validator.processOps([10, 11, 12].map((id) => ({op: 'attr', id, name: 'style', value: refused})));
+    expect(validator.stopped).toBeNull();
+    validator.processOps([img(20, 4)]);
+    expect(validator.stopped).toBe(PAST_THE_CAP);
+  });
+
+  it('counts a sheet\'s images whenever it shows them, a sheet it showed before and sanitized already too', () => {
+    const {validator} = strict();
+    const sheet = [0, 1, 2, 3].map((tag) => `.i${tag} { ${backgroundOf(tag)} }`).join('\n');
+    validator.processOps([{op: 'el', id: 2, tag: 'style'}, {op: 'text', id: 3, data: sheet}, {op: 'ins', parent: 2, id: 3, before: null}]);
+    validator.processOps([{op: 'data', id: 3, data: 'p { color: red }'}]);
+    validator.processOps([{op: 'data', id: 3, data: sheet}]);
+    expect(validator.stopped).toBeNull();
+    validator.processOps([img(10, 4)]);
+    expect(validator.stopped).toBe(PAST_THE_CAP);
+  });
+
+  it('gives an inline image to the property that shows it, which a script may set again alone', () => {
+    const {validator} = strict();
+    validator.processOps([{op: 'el', id: 2, tag: 'div', attrs: {style: `color: red; ${backgroundOf(0)}`}}, img(3, 1), img(4, 2), img(5, 3)]);
+    // another property: the background stays, and counts
+    validator.processOps([{op: 'style', id: 2, name: 'color', value: 'blue'}]);
+    validator.processOps([img(6, 4)]);
+    expect(validator.stopped).toBe(PAST_THE_CAP);
+
+    const second = strict().validator;
+    second.processOps([{op: 'el', id: 2, tag: 'div', attrs: {style: `color: red; ${backgroundOf(0)}`}}, img(3, 1), img(4, 2), img(5, 3)]);
+    // the script takes away the background the attribute set
+    second.processOps([{op: 'style', id: 2, name: 'background-image', value: ''}]);
+    second.processOps([img(6, 4)]);
+    expect(second.stopped).toBeNull();
+  });
+
+  it('counts a script animation\'s keyframes until it is removed', () => {
+    const anim = (aid: number, tags: number[]) => ({
+      aid, target: 2, composite: 'replace', iterationComposite: 'replace', startTime: 0, holdTime: null as number, playbackRate: 1,
+      timing: {duration: 1000, delay: 0, endDelay: 0, iterations: 1, iterationStart: 0, direction: 'normal', fill: 'none', easing: 'linear'},
+      keyframes: tags.map((tag, i) => ({offset: i / (tags.length - 1), easing: 'linear', composite: null as string, values: {'background-image': `url(${image(tag)})`}}))
+    });
+    const {validator} = strict();
+    validator.processOps([{op: 'el', id: 2, tag: 'div'}, img(3, 0)]);
+    expect(validator.validateAnim([anim(1, [1, 2, 3])])).toHaveLength(1);
+    expect(validator.stopped).toBeNull();
+    expect(validator.validateAnim([{aid: 1, remove: true}])).toEqual([{aid: 1, remove: true}]);
+    validator.processOps([img(4, 4), img(5, 5), img(6, 6)]);
+    expect(validator.stopped).toBeNull();
+    expect(validator.validateAnim([anim(2, [7, 8])])).toEqual([]);
+    expect(validator.stopped).toBe(`Image limit exceeded: data: images of ${6 * MEGAPIXEL} pixels together (max ${4 * MEGAPIXEL})`);
+  });
+
+  it('charges the images new to the document to a rate once it has loaded: 1024² a second, after a burst of the cap', () => {
+    const {validator, wait} = strict();
+    validator.processOps([img(2, 0)]);
+    validator.markLoaded();
+    // an element made again with the image it had (innerHTML) shows nothing new
+    for(let id = 2; id < 40; id++) validator.processOps([{op: 'rm', id}, img(id + 1, 0)]);
+    expect(validator.stopped).toBeNull();
+    const swap = (tag: number) => validator.processOps([{op: 'attr', id: 40, name: 'src', value: image(tag)}]);
+    for(let tag = 1; tag <= 4; tag++) swap(tag);
+    wait(1);
+    swap(5);
+    expect(validator.stopped).toBeNull();
+    // the attack's second phase: another image in the same second
+    expect(swap(6)).toEqual([]);
+    expect(validator.stopped).toBe(`Image limit exceeded: new data: images of more than ${MEGAPIXEL} pixels a second`);
+  });
+
+  it('lets every widget of the fixtures but the attacks show all its images at once', () => {
+    const attacks = path.join(WIDGET_FIXTURES, 'attacks') + path.sep;
+    for(const file of widgetFixtureFiles()) {
+      if(file.startsWith(attacks)) continue;
+      const pixels = [...fixtureImageUrls(file)].filter((url) => checkUrl(url, 'image') === url).reduce((sum, url) => {
+        const [width, height] = dataImageSize(url);
+        return sum + width * height;
+      }, 0);
+      expect(pixels, file).toBeLessThanOrEqual(4 * MEGAPIXEL);
+    }
+  });
+});
+
+// A widget's DOM is laid out by the chat page itself, and Chromium's renderer runs out of stack on a deep enough tree,
+// with the whole page: at ~270 nested inline tables, ~900 table cells, ~1,700 plain divs. The validator stops a widget
+// nested deeper than its cap before any renderer lays the batch out (UPSTREAM.md, item 16).
+describe('how deeply a widget\'s nodes nest (validator.ts)', () => {
+  const STOPPED = (depth: number) => `Nesting depth limit exceeded: ${depth} levels (max 64)`;
+  const strict = skeletonValidator;
+  /** `count` nested display:table-cell elements from id `from` on, the first one under `parent` (null: under none). */
+  const chain = (parent: number | null, from: number, count: number) => Array.from({length: count}, (_, i): Record<string, unknown>[] => [
+    {op: 'el', id: from + i, tag: 'div', attrs: {style: 'display:table-cell'}},
+    ...(i || parent !== null ? [{op: 'ins', parent: i ? from + i - 1 : parent, id: from + i, before: null as null}] : [])
+  ]).flat();
+
+  it('lets a widget nest 64 deep and stops it at 65, the batch refused whole', () => {
+    const validator = strict();
+    // 62 elements under <body>, the last 64 deep
+    expect(validator.processOps(chain(3, 10, 62))).not.toEqual([]);
+    expect(validator.stopped).toBeNull();
+    // a text in the deepest one is a level of its own
+    expect(validator.processOps([{op: 'text', id: 100, data: 'deep'}, {op: 'ins', parent: 71, id: 100, before: null}])).toEqual([]);
+    expect(validator.stopped).toBe(STOPPED(65));
+  });
+
+  it('counts the document as a batch leaves it: a subtree moved up within the batch, a detached one not at all', () => {
+    const validator = strict();
+    // 100 deep, then the lower half moved under <body> in the same batch: 52 deep
+    expect(validator.processOps([...chain(3, 10, 100), {op: 'ins', parent: 3, id: 60, before: null}])).not.toEqual([]);
+    expect(validator.stopped).toBeNull();
+    // 980 nested off the document (attacks/deep-nesting-table-cells, before it attaches them)
+    expect(validator.processOps(chain(null, 200, 980))).not.toEqual([]);
+    expect(validator.stopped).toBeNull();
+    // and attached
+    expect(validator.processOps([{op: 'ins', parent: 3, id: 200, before: null}])).toEqual([]);
+    expect(validator.stopped).toBe(STOPPED(982));
+  });
+
+  it('caps nothing in compat', () => {
+    const validator = new Validator(() => {});
+    validator.processOps([{op: 'el', id: 2, tag: 'html'}, {op: 'ins', parent: 1, id: 2, before: null}]);
+    expect(validator.processOps(chain(2, 10, 980))).not.toEqual([]);
+    expect(validator.stopped).toBeNull();
   });
 });
 
@@ -416,7 +581,7 @@ describe('a computed style in the shim (sandbox/layout.ts)', () => {
     const {document, ensureCreated, getComputedStyle} = await loadShim();
     const queries: {prop?: string}[] = [];
     const full: Record<string, string> = {'color': 'red', 'display': 'block', 'touch-action': 'auto'};
-    onHost = (kind, arg) => {
+    shimHost.onHost = (kind, arg) => {
       if(kind !== 'query') return;
       const q = JSON.parse(arg);
       queries.push(q);
@@ -438,12 +603,10 @@ describe('a computed style in the shim (sandbox/layout.ts)', () => {
     // a property read without enumerating: asked for alone, not the some 400 a browser lists
     expect(getComputedStyle(read).color).toBe('red');
     expect(queries.map((q) => q.prop ?? null)).toEqual([null, 'margin', 'color']);
-    onHost = () => undefined;
+    shimHost.onHost = () => undefined;
   });
 });
 
-/** What a renderer posted to its host. */
-type Posted = {type: string, [key: string]: any};
 /** The renderer suites' clean-up: what render() mocked and stubbed goes. */
 const unrender = () => {
   vi.restoreAllMocks();
@@ -451,37 +614,15 @@ const unrender = () => {
 };
 
 /** The renderer core of one widget on a shadow root, as the shadow renderer makes it; its clock is `now`. */
-const ID = {body: 2, p: 3};
 let now = 1000;
 const render = async(origin: () => null = () => null) => {
   vi.spyOn(performance, 'now').mockImplementation(() => now);
-  // one that keeps nothing it is handed (the setup's mock records every call)
-  vi.stubGlobal('ResizeObserver', class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  });
-  const {createRenderer} = await import('widget-sandbox/renderer/core');
-  const host = document.createElement('div');
-  document.body.append(host);
-  const root = host.attachShadow({mode: 'open'});
-  const [html, head, body] = ['div', 'div', 'div'].map((tag) => document.createElement(tag));
-  html.append(head, body);
-  root.append(html);
   // © is an emoji of the client's
   const emoji = (text: string) => {
     const runs = text.split(/(©)/).filter(Boolean).map((part) => part === '©' ? {emoji: part, src: 'data:,'} : part);
     return runs.some((run) => typeof run !== 'string') ? runs : undefined;
   };
-  const renderer = createRenderer({
-    doc: document, root, roots: () => ({html, head, body}), origin, docHeight: () => 0, matchMedia: () => false,
-    viewport: () => ({innerWidth: 300, innerHeight: 300, dpr: 1}), onViewportResize: () => () => {},
-    onColorSchemeChange: () => () => {}, deferSize: true, emoji
-  });
-  const posted: Posted[] = [];
-  renderer.init((msg) => posted.push(msg as typeof posted[number]));
-  const ops = (...list: object[]) => renderer.onMessage({type: 'ops', ops: list});
-  ops({op: 'el', id: ID.body, tag: 'body', attrs: [], adopt: 'body'}, {op: 'el', id: ID.p, tag: 'p', attrs: []}, {op: 'ins', parent: ID.body, id: ID.p, before: null});
+  const {ops, posted, body, renderer} = renderWidget({origin, emoji});
   let nextId = 10;
   const text = (data: string) => {
     const id = nextId++;
@@ -622,6 +763,31 @@ describe('what serializing an event costs (renderer/core.ts)', () => {
   });
 });
 
+// A name an event carries — an animation's, a transitioned property's, a pseudo-element's — reaches the engine every
+// widget of the page shares at most 256 characters long: one of 20,000 went with every iteration (UPSTREAM.md, item 19).
+describe('the names an event carries (renderer/core.ts)', () => {
+  afterEach(unrender);
+
+  const NAME_LENGTH = 256;
+  it(`cuts a name past ${NAME_LENGTH} characters`, async() => {
+    const {renderer, body, posted} = await render();
+    renderer.onMessage({type: 'listen', types: ['animationiteration', 'transitionend'], since: 0});
+    const target = body.querySelector('p');
+    posted.length = 0;
+    const long = 'k'.repeat(NAME_LENGTH * 4);
+    const iteration = new Event('animationiteration', {bubbles: true, composed: true});
+    Object.defineProperties(iteration, {animationName: {value: long}, elapsedTime: {value: 0}, pseudoElement: {value: ''}});
+    target.dispatchEvent(iteration);
+    const transition = new Event('transitionend', {bubbles: true, composed: true});
+    Object.defineProperties(transition, {propertyName: {value: '--' + long}, elapsedTime: {value: 0}, pseudoElement: {value: '::' + long}});
+    target.dispatchEvent(transition);
+    const [iterated, ended] = posted.filter((msg) => msg.type === 'event').map((msg) => msg.ev);
+    expect(iterated.animationName).toBe(long.slice(0, NAME_LENGTH));
+    expect(ended.propertyName).toBe(('--' + long).slice(0, NAME_LENGTH));
+    expect(ended.pseudoElement).toBe(('::' + long).slice(0, NAME_LENGTH));
+  });
+});
+
 // What may be a grid is read from the widget's declarations, matched by selector, never from a computed value (in a
 // shadow root whose host is a size container that is a layout already): a state that changes without an op counts as
 // held both ways (layout-policy.ts, UPSTREAM.md item 14).
@@ -679,7 +845,6 @@ describe('the layout budget (renderer/core.ts)', () => {
   const sheet = (css: string): object[] => [
     {op: 'el', id: 90, tag: 'style', attrs: []}, {op: 'ins', parent: ID.body, id: 90, before: null}, {op: 'css', id: 90, text: css}
   ];
-  const limits = (posted: Posted[]) => posted.filter((msg) => msg.type === 'limit');
   const hidden = (body: HTMLElement) => [...body.querySelectorAll<HTMLElement>('[id^="d"]')]
   .filter((el) => el.style.getPropertyValue('display') === 'none' && el.style.getPropertyPriority('display') === 'important')
   .map((el) => el.id);
@@ -689,7 +854,7 @@ describe('the layout budget (renderer/core.ts)', () => {
     // in a batch with a scroll after them: the scroll is a layout, and it does not come
     ops(...sheet('div{display:grid}'), ...nested(30), {op: 'prop', id: 129, name: 'scrollTop', value: 10},
       {op: 'el', id: 200, tag: 'span', attrs: [['id', 'after']]}, {op: 'ins', parent: ID.p, id: 200, before: null});
-    expect(limits(posted)).toEqual([expect.objectContaining({code: 'layout-limit'})]);
+    expect(limitMessages(posted)).toEqual([expect.objectContaining({code: 'layout-limit'})]);
     // the body (a div: a grid), the <p> and the <style> under it, the 30 divs: 33 nodes, a budget of 101,650 boxes. The
     // body is laid out once, the <p>, the <style> and d0 twice, d(i) 2^(i+1) times: the nodes with at most 15 grids
     // above them come to 2^16 + 3 boxes, with 16 to 2^17 + 3. The grids with 15 above them go: d14, and what it holds.
@@ -699,7 +864,7 @@ describe('the layout budget (renderer/core.ts)', () => {
     // and the widget takes nothing more
     ops({op: 'el', id: 201, tag: 'span', attrs: [['id', 'later']]}, {op: 'ins', parent: ID.p, id: 201, before: null});
     expect(body.querySelector('#later')).toBeNull();
-    expect(limits(posted)).toHaveLength(1);
+    expect(limitMessages(posted)).toHaveLength(1);
   });
 
   it('counts what a user\'s state, a substitution, an inline style or a script\'s keyframes may make a grid', async() => {
@@ -707,29 +872,29 @@ describe('the layout budget (renderer/core.ts)', () => {
       ['a :hover rule', async() => {
         const {ops, posted} = await render();
         ops(...sheet('.never-hovered:hover div{display:grid}'), {op: 'attr', id: ID.p, name: 'class', value: 'never-hovered'}, ...nested(30));
-        expect(limits(posted)).toHaveLength(1);
+        expect(limitMessages(posted)).toHaveLength(1);
       }],
       ['a var() display', async() => {
         const {ops, posted} = await render();
         ops(...sheet('div{display:var(--d,block)}'), ...nested(30));
-        expect(limits(posted)).toHaveLength(1);
+        expect(limitMessages(posted)).toHaveLength(1);
       }],
       ['an inline style', async() => {
         const {ops, posted} = await render();
         ops(...nested(30, [['style', 'display: grid']]));
-        expect(limits(posted)).toHaveLength(1);
+        expect(limitMessages(posted)).toHaveLength(1);
       }],
       ['a script\'s keyframes', async() => {
         const {renderer, ops, posted} = await render();
         ops(...nested(30));
-        expect(limits(posted)).toHaveLength(0);
+        expect(limitMessages(posted)).toHaveLength(0);
         renderer.onMessage({type: 'anim', now: 0, anims: Array.from({length: 30}, (_, i) => displayAnimation(i + 1, 100 + i, 'grid'))});
-        expect(limits(posted)).toHaveLength(1);
+        expect(limitMessages(posted)).toHaveLength(1);
       }],
       ['an animation shorthand that waits for a substitution (its longhands are empty strings until then)', async() => {
         const {ops, posted} = await render();
         ops(...sheet('@keyframes k{from,to{display:grid}}div{--a:k 1s infinite;animation:var(--a)}'), ...nested(30));
-        expect(limits(posted)).toHaveLength(1);
+        expect(limitMessages(posted)).toHaveLength(1);
       }]
     ];
     for(const [name, run] of variants) {
@@ -744,10 +909,10 @@ describe('the layout budget (renderer/core.ts)', () => {
     const {ops, posted} = await render();
     // a plain text before the divs is no element: `* + #d0` matches nothing
     ops(...sheet('* + #d0, * + #d0 div{display:grid}'), {op: 'text', id: 80, data: 'plain'}, {op: 'ins', parent: ID.p, id: 80, before: null}, ...nested(30));
-    expect(limits(posted)).toHaveLength(0);
+    expect(limitMessages(posted)).toHaveLength(0);
     // with an emoji of the client's it stands in a <tw-text> before them, and all 30 are grids
     ops({op: 'data', id: 80, data: 'a©b'});
-    expect(limits(posted)).toHaveLength(1);
+    expect(limitMessages(posted)).toHaveLength(1);
   });
 
   it('forgets a script\'s animation that may make a grid once it is removed or given other keyframes', async() => {
@@ -758,7 +923,7 @@ describe('the layout budget (renderer/core.ts)', () => {
       renderer.onMessage({type: 'anim', now: 0, anims: [displayAnimation(i + 1, 100 + i, 'grid')]});
       renderer.onMessage({type: 'anim', now: 0, anims: i % 2 ? [{aid: i + 1, remove: true}] : [displayAnimation(i + 1, 100 + i, 'block')]});
     }
-    expect(limits(posted)).toHaveLength(0);
+    expect(limitMessages(posted)).toHaveLength(0);
   });
 
   it('counts the widget built out of the page with its sheets, before it is put in', async() => {
@@ -767,7 +932,7 @@ describe('the layout budget (renderer/core.ts)', () => {
       const {ops, posted, body} = await render();
       (body.getRootNode() as ShadowRoot).host.remove();
       ops(...sheet(css), ...nested(30));
-      expect(limits(posted)).toHaveLength(stops);
+      expect(limitMessages(posted)).toHaveLength(stops);
       unrender();
     }
   });
@@ -777,7 +942,7 @@ describe('the layout budget (renderer/core.ts)', () => {
     // the last of the body's children: `:not(:last-child)` matches it once the badge comes after it
     ops(...sheet('.late:not(:last-child) div{display:grid}'), {op: 'el', id: 60, tag: 'div', attrs: [['class', 'late']]},
       {op: 'ins', parent: ID.body, id: 60, before: null}, ...nested(30, [], 60));
-    expect(limits(posted)).toHaveLength(0);
+    expect(limitMessages(posted)).toHaveLength(0);
     renderer.onMessage({type: 'frozen', reason: 'CPU limit exceeded', fatal: true});
     expect(body.querySelector('[data-tw-badge]')).not.toBeNull();
     expect(hidden(body)).toHaveLength(1);
@@ -787,6 +952,6 @@ describe('the layout budget (renderer/core.ts)', () => {
     const {ops, posted} = await render();
     ops(...sheet('.g{display:grid}'), ...nested(3, [['class', 'g']]),
       ...Array.from({length: 1500}, (_, i): object[] => [{op: 'el', id: 1000 + i, tag: 'span', attrs: []}, {op: 'ins', parent: 102, id: 1000 + i, before: null}]).flat());
-    expect(limits(posted)).toHaveLength(0);
+    expect(limitMessages(posted)).toHaveLength(0);
   });
 });

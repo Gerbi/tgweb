@@ -71,7 +71,7 @@ function setText(message: Message.message, text: string, entities: MessageEntity
   // as the worker does with a message it gets (`appMessagesManager.wrapMessageEntities`)
   const wrapped = wrapMessageEntities(text, entities);
   message.message = wrapped.message;
-  message.entities = entities;
+  message.entities = wrapped.entities;
   message.totalEntities = wrapped.totalEntities;
   delete message.rich_message;
 }
@@ -316,6 +316,19 @@ export const getDimensions = (): Dimension[] => [{
         date: message.date - 3600
       };
       message.fwdFromId = context.myId;
+    }
+  }, {
+    // * a message of an imported history: a name and a date from the uploaded file, no account
+    id: 'imported',
+    label: 'Imported',
+    apply: (message) => {
+      message.fwd_from = {
+        _: 'messageFwdHeader',
+        pFlags: {imported: true},
+        from_name: 'Alice Carter',
+        date: message.date - 86400 * 365
+      };
+      delete message.fwdFromId;
     }
   }]
 }, {

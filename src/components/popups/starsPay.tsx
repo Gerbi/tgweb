@@ -21,7 +21,6 @@ import partition from '@helpers/array/partition';
 import getServerMessageId from '@appManagers/utils/messageId/getServerMessageId';
 import cancelEvent from '@helpers/dom/cancelEvent';
 import {NULL_PEER_ID, TON_CURRENCY} from '@appManagers/constants';
-import tsNow from '@helpers/tsNow';
 import classNames from '@helpers/string/classNames';
 import {useChat, useUser} from '@stores/peers';
 import {getStarsSubscriptionPresentation} from '@appManagers/utils/payments/starsSubscription';
@@ -44,6 +43,7 @@ import {getMiddleware} from '@helpers/middleware';
 import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import type AppMediaViewer from '@components/mediaViewer';
 import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
+import {getServerTime} from '@stores/serverTime';
 
 const TEST_FIRST_TIME = DEBUG && false;
 
@@ -310,7 +310,9 @@ export default function showStarsPayPopup(options: StarsPayOptions): StarsPayHan
           middleware,
           size: 90,
           paidMedia,
-          paidMediaPeerId: message ? message.fwdFromId || message.fromId : peerId,
+          // * paid media is sold where it was posted; an invoice is sold by its form's bot, whoever sent or
+          // * forwarded the message (tdesktop: `SendCreditsConfirmText`)
+          paidMediaPeerId: paidMedia && message ? message.fwdFromId || message.fromId : peerId,
           chatInvite,
           subscription,
           photo: form?._ === 'payments.paymentFormStarGift' ? undefined : form?.photo as WebDocument.webDocument
@@ -366,7 +368,7 @@ export default function showStarsPayPopup(options: StarsPayOptions): StarsPayHan
       const subscriptionUser = subscription && peerId.isUser() && useUser(peerId.toUserId());
       const subscriptionPresentation = subscription && getStarsSubscriptionPresentation(
         subscription,
-        tsNow(true),
+        getServerTime(),
         subscriptionUser && subscriptionUser._ === 'user' && !subscriptionUser.pFlags.bot
       );
 
@@ -748,7 +750,7 @@ export default function showStarsPayPopup(options: StarsPayOptions): StarsPayHan
         >
           <PopupElement.Header>
             <PopupElement.CloseButton />
-            {!isReceipt && (!subscription || tsNow(true) > subscription.until_date) && <StarsBalance ton={isTon} />}
+            {!isReceipt && (!subscription || subscriptionPresentation.expired) && <StarsBalance ton={isTon} />}
           </PopupElement.Header>
           <PopupElement.Body class={isReceipt ? 'is-receipt' : undefined}>
             <PopupElement.Scrollable>

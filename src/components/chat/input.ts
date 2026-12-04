@@ -16,7 +16,7 @@ import AiSendSparkles from '@components/chat/aiSendSparkles';
 import AiRewriteEffect from '@components/chat/aiRewriteEffect';
 import AiSendFlight from '@components/chat/aiSendFlight';
 import liteMode from '@helpers/liteMode';
-import {appSettings, setAppSettings} from '@stores/appSettings';
+import {appState, setAppState} from '@stores/appState';
 import anchorCallback from '@helpers/dom/anchorCallback';
 import type {MyDocument} from '@appManagers/appDocsManager';
 import getDocumentInput from '@appManagers/utils/docs/getDocumentInput';
@@ -38,7 +38,6 @@ import {
   WebPage,
   Message,
   UserFull,
-  AttachMenuPeerType,
   BotMenuButton,
   MessageMedia,
   InputReplyTo,
@@ -95,6 +94,8 @@ import AutocompleteHelper from '@components/chat/autocompleteHelper';
 import MentionsHelper from '@components/chat/mentionsHelper';
 import fixSafariStickyInput from '@helpers/dom/fixSafariStickyInput';
 import ReplyKeyboard from '@components/chat/replyKeyboard';
+import {KEYBOARD_DURATION} from '@components/chat/keyboardTiming';
+import {canSlideComposer, slideComposer} from '@components/chat/composerSlide';
 import InlineHelper from '@components/chat/inlineHelper';
 import debounce, {DebounceReturnType} from '@helpers/schedulers/debounce';
 import {putPreloader} from '@components/putPreloader';
@@ -140,6 +141,7 @@ import RichInputHandler from '@helpers/dom/richInputHandler';
 import draftsAreEqual from '@appManagers/utils/drafts/draftsAreEqual';
 import wrapEmojiText from '@lib/richTextProcessor/wrapEmojiText';
 import {ObjectURLScope} from '@helpers/objectUrlScope';
+import attachMenuBotMatchesPeer from '@appManagers/utils/attachMenuBots/attachMenuBotMatchesPeer';
 import getAttachMenuBotIcon from '@appManagers/utils/attachMenuBots/getAttachMenuBotIcon';
 import type {RichMessageValidationResult} from '@appManagers/utils/richMessage/validateRichMessage';
 import forEachReverse from '@helpers/array/forEachReverse';
@@ -229,6 +231,8 @@ import {APP_TABS} from '@lib/appColumns';
 import verifyMenuItem from '@helpers/verifyMenuItem';
 import {isWalletAvailable, isWalletReleased} from '@lib/wallet/release';
 import toastError from '@components/toastError';
+import matchInlineBotQuery from '@components/chat/matchInlineBotQuery';
+import {getServerTime} from '@stores/serverTime';
 
 const HOT_CHAT_INPUTS = import.meta.hot ? [] as ChatInput[] : null;
 let botCommandsListId = 0;
@@ -494,6 +498,8 @@ export default class ChatInput {
   public forwarding: {[fromPeerId: PeerId]: number[]};
   /** the second the forwarded video starts at ("Share at 0:42") */
   public forwardingVideoTimestamp: number;
+  /** a game's score goes with the forwarded game ("share score") */
+  public forwardingWithMyScore: boolean;
   private forwardingKeepsAuthor = false;
   public replyToMsgId: MessageSendingParams['replyToMsgId'];
   public replyToStoryId: MessageSendingParams['replyToStoryId'];
@@ -637,6 +643,8 @@ export default class ChatInput {
   // private activeContainer: HTMLElement;
 
   private sendAs: ChatSendAs;
+  /** the ones `sendAs` took the place of, gone when the next layout is put up */
+  private replacedSendAs: ChatSendAs[];
   public sendAsPeerId: PeerId;
 
   private replyInTopicOverlay: HTMLDivElement;
@@ -645,6 +653,8 @@ export default class ChatInput {
   private freezedFocused: boolean;
   /** True while `finishPeerChange` runs — suppresses animated plate centering. */
   private peerChanging: boolean;
+  // * the chat the composer was last laid out for (`finishPeerChange`): while another opens, it still shows this one
+  private laidOutPeerId: PeerId;
   public onFocusChange: (isFocused: boolean) => void;
   public onMenuToggle: (isOpen: boolean) => void;
   public onUpdateSendBtn: (icon: ChatSendBtnIcon) => void;
@@ -1209,11 +1219,24 @@ export default class ChatInput {
     });
     this.listenerSetter.add(this.replyKeyboard)('open', () => {
       this.btnToggleReplyMarkup.classList.add('active');
+      // * in the place of the emoji panel under the field: the keyboard comes from where the panel has the field
+      if(this.emoticonsUnderHeight) {
+        this.emoticonsUnderHeight = 0;
+        this.replyKeyboard.takeOverRoom();
+      }
+
       if(this.emoticonsDropdown?.isActive()) this.emoticonsDropdown.toggle(false);
       // * one under the field is out of it at once, closed now or still fading (it is no more active then, but laid
       // * out for its time): the two would stand one on another, the field on both
       const element = this.emoticonsDropdown?.getElement();
-      if(element?.classList.contains('is-under') && this.emoticonsDropdown.chatInput === this) element.style.display = 'none';
+      if(element?.classList.contains('is-under') && this.emoticonsDropdown.chatInput === this) {
+        element.style.display = 'none';
+        // * and the field stands on the keyboard now, not on the panel on its way down
+        this.emoticonsClosing = false;
+        this.emoticonsSlide?.cancel();
+        this.emoticonsSlide = undefined;
+        this.updateEmoticonsUnder();
+      }
       this.updateReplyMarkupToggle();
       this.updateKeyboardPlaceholder();
     });
@@ -1350,7 +1373,8 @@ export default class ChatInput {
         return;
       }
 
-      const middleware = this.getMiddleware();
+      // * a menu button that comes while the profile loads takes the list's place: the list does not open under it
+      const middleware = this.getMiddleware(() => !this.botMenuButton);
       const isShown = icon.classList.contains('state-back');
       if(isShown) {
         this.botCommands.toggle(true);
@@ -1702,29 +1726,7 @@ export default class ChatInput {
               this.chat.openWebApp({attachMenuBot, fromAttachMenu: true});
             },
             iconDoc: icon?.icon as MyDocument,
-            verify: async() => {
-              let found = false;
-
-              const verifyMap: {
-                [type in AttachMenuPeerType['_']]: () => boolean | Promise<boolean>
-              } = {
-                attachMenuPeerTypeSameBotPM: () => this.chat.peerId.toUserId() === attachMenuBot.bot_id,
-                attachMenuPeerTypeBotPM: () => this.chat.isBot,
-                attachMenuPeerTypePM: () => this.chat.peerId.isUser(),
-                attachMenuPeerTypeChat: () => this.chat.isAnyGroup,
-                attachMenuPeerTypeBroadcast: () => this.chat.isBroadcast
-              };
-
-              for(const peerType of attachMenuBot.peer_types) {
-                const verify = verifyMap[peerType._];
-                found = await verify();
-                if(found) {
-                  break;
-                }
-              }
-
-              return found;
-            }
+            verify: async() => attachMenuBotMatchesPeer(attachMenuBot, this.chat)
           };
 
           return button;
@@ -1823,7 +1825,7 @@ export default class ChatInput {
       this.setAiSendStyleKey = setAiSendStyleKey;
       createEffect(() => {
         const key = aiSendStyleKey();
-        this.btnSend.classList.toggle('has-ai-send-style', !!(key && readKeptAiSendStyle(appSettings.aiSendStyles?.[key])));
+        this.btnSend.classList.toggle('has-ai-send-style', !!(key && readKeptAiSendStyle(appState.aiSendStyles?.[key])));
         if(this.sendBtnIcon) {
           this.updateSendBtnLabel();
           this.updateAiSendSparkles();
@@ -1911,6 +1913,23 @@ export default class ChatInput {
       this.listenerSetter.add(this.emoticonsDropdown)('close', this.onEmoticonsClose);
 
       if(emoticonsDropdown === this.emoticonsDropdown) {
+        const observer = new ResizeObserver(this.updateEmoticonsUnder);
+        this.listenerSetter.add(this.emoticonsDropdown)('openAfterLayout', () => {
+          this.emoticonsClosing = false;
+          this.updateEmoticonsUnder();
+        });
+        this.listenerSetter.add(this.emoticonsDropdown)('closed', () => {
+          this.emoticonsClosing = false;
+          this.emoticonsSlide?.cancel();
+          this.emoticonsSlide = undefined;
+          this.updateEmoticonsUnder();
+          if(this.emoticonsDropdown.chatInput === this) this.replyKeyboard?.resume();
+        });
+        observer.observe(this.chatInput);
+        this.chat.destroyMiddlewareHelper.onDestroy(() => {
+          observer.disconnect();
+          this.emoticonsSlide?.cancel();
+        });
         createRoot((dispose) => {
           this.chat.destroyMiddlewareHelper.onDestroy(dispose);
           createEffect(() => {
@@ -2103,6 +2122,7 @@ export default class ChatInput {
       if(peerId === this.chat?.peerId) {
         this.updateGiftButtonVisibility();
         this.updateEphemeralComposer();
+        this.refreshBotCommands(peerId);
         if(this.previousQuery?.startsWith('/')) {
           this.previousQuery = undefined;
           this.checkAutocomplete();
@@ -2320,13 +2340,13 @@ export default class ChatInput {
     this.fileInput.multiple = richMediaItemAction?.action !== 'replace';
     this.fileInput.value = '';
 
-    promise.then(files => {
-      idleController.removeEventListener('change', onIdleChange);
-      if(!files.length && this.fileSelectionPromise === promise && this.fileSelectionIsCurrent) {
-        this.handleSelectedFiles([]);
-      }
-    });
+    promise.then(() => idleController.removeEventListener('change', onIdleChange));
 
+    // * where the dialog has no `cancel` event, the window getting its focus back is the only sign that it closed: that
+    // * settles the promise for those waiting on it (the stories viewer resumes its story), and nothing more. The focus
+    // * can come back while the dialog is still open (an app embedding the page refocuses it), and the files can come
+    // * later than the focus (one that is downloaded first) - the selection stays open for them till `change`, `cancel`
+    // * or the next pick
     const onIdleChange = (idle: boolean) => {
       if(promise !== this.fileSelectionPromise) {
         promise.resolve([]);
@@ -2648,13 +2668,69 @@ export default class ChatInput {
    * stands there too, is out of it at once, or the field would stand on both meanwhile
    */
   public onEmoticonsUnder() {
+    // * in the bot keyboard's place, which goes at once: the panel comes from where the keyboard has the field
+    const room = this.chat.handOverChatInputRoom('emoticons');
+    this.emoticonsHandedRoom = room !== this.emoticonsUnderHeight;
+    this.emoticonsUnderHeight = room;
     this.replyKeyboard?.suspend(false);
   }
 
+  private emoticonsUnderHeight = 0;
+  private emoticonsSlide?: Animation;
+  private emoticonsClosing = false;
+  // * the room it has is the bot keyboard's, left to it (`onEmoticonsUnder`): it goes on from there
+  private emoticonsHandedRoom = false;
+
+  /**
+   * The emoji panel under this field (a phone's): the room it takes under the field, as the bot keyboard's
+   * (`Chat.setChatInputKeyboardHeight`) - the corner buttons on the field go up with it already. It comes up or goes down
+   * with the field on it; a change of its size as it stands is at once
+   */
+  private updateEmoticonsUnder = () => {
+    if(this.emoticonsClosing) return;
+    const panel = this.emoticonsDropdown.getElement();
+    const under = panel.parentElement === this.chatInput && panel.classList.contains('is-under') && panel.offsetHeight > 0;
+    const style = under && getComputedStyle(panel);
+    const height = under ? panel.offsetHeight + parseFloat(style.marginTop) -
+      parseFloat(style.getPropertyValue('--emoticons-bottom-offset')) : 0;
+    this.chatInput.classList.toggle('has-emoticons-under', under);
+    const handed = this.emoticonsHandedRoom;
+    if(under) this.emoticonsHandedRoom = false;
+    if(this.emoticonsUnderHeight === height) {
+      return;
+    }
+
+    const previous = this.emoticonsUnderHeight;
+    this.emoticonsSlide?.cancel();
+    this.emoticonsSlide = undefined;
+    const motion = (!previous || !height || handed) && canSlideComposer(this.chatInput);
+    this.emoticonsUnderHeight = height;
+    this.chat.setChatInputKeyboardHeight(height, motion ? KEYBOARD_DURATION : undefined, 'emoticons');
+    if(motion) {
+      const animation = this.emoticonsSlide = slideComposer(this.chatInput, height - previous, 0);
+      animation.finished.then(() => {
+        if(this.emoticonsSlide !== animation) return;
+        this.emoticonsSlide = undefined;
+        animation.cancel();
+      }, noop);
+    }
+  };
+
   private onEmoticonsClose = () => {
     this.onEmoticonsToggle(false);
+    this.emoticonsHandedRoom = false;
+    // * the field goes down with the panel under it, which stays laid out meanwhile (`EmoticonsDropdown.getCloseDelay`)
+    // * and is cancelled once it is gone (`closed`)
+    if(this.emoticonsUnderHeight && canSlideComposer(this.chatInput)) {
+      const height = this.emoticonsUnderHeight;
+      this.emoticonsClosing = true;
+      this.emoticonsSlide?.cancel();
+      this.emoticonsUnderHeight = 0;
+      this.chat.setChatInputKeyboardHeight(0, KEYBOARD_DURATION, 'emoticons');
+      this.emoticonsSlide = slideComposer(this.chatInput, 0, height);
+    }
     // * a bot keyboard that came while the user had it open: once it is closed, which it is after the event
-    if(this.emoticonsDropdown.chatInput === this) queueMicrotask(() => this.replyKeyboard?.resume());
+    if(this.emoticonsDropdown.chatInput === this && !this.emoticonsClosing) queueMicrotask(() => this.replyKeyboard?.resume());
   };
 
   // * the emoji panel the user has open over or under this field: the panel is every chat's
@@ -3166,9 +3242,13 @@ export default class ChatInput {
       (this.chat.type === ChatType.Chat || this.chat.type === ChatType.Discussion)
     ) {
       let firstChange = true;
-      this.sendAs = new ChatSendAs({
+      // * a replaced one stays on screen with its chat until the next one is put up, and still hears of that chat
+      // * (`peer_full_update`): neither who the composer sends as nor the composer's layout is its to set anymore
+      const isCurrent = () => this.sendAs === sendAs;
+      const sendAs = this.sendAs = new ChatSendAs({
         managers: this.managers,
         onReady: (container, skipAnimation) => {
+          if(!isCurrent()) return;
           let useRafs = 0;
           if(!container.parentElement) {
             this.newMessageWrapper.prepend(container);
@@ -3178,6 +3258,7 @@ export default class ChatInput {
           this.updateOffset('as', true, skipAnimation, useRafs);
         },
         onChange: (sendAsPeerId) => {
+          if(!isCurrent()) return;
           this.sendAsPeerId = sendAsPeerId;
 
           // do not change placeholder earlier than finishPeerChange does
@@ -3198,6 +3279,10 @@ export default class ChatInput {
     return this.sendAs;
   }
 
+  private destroyReplacedSendAs() {
+    this.replacedSendAs?.splice(0).forEach((sendAs) => sendAs.destroy());
+  }
+
   public async finishPeerChange(options: Parameters<Chat['finishPeerChange']>[0]) {
     const {peerId, startParam, middleware} = options;
 
@@ -3215,7 +3300,9 @@ export default class ChatInput {
       attachMenu
     } = this;
 
-    const previousSendAs = this.sendAs;
+    // * kept by the composer, not by this layout: one never put up (the chat was left before its first screen) does not
+    // * run what it returns, and the control it replaced would stay in the composer for good
+    if(this.sendAs) (this.replacedSendAs ??= []).push(this.sendAs);
     const sendAs = this.createSendAs();
     const filteredAttachMenuButtons = this.filterAttachMenuButtons();
 
@@ -3269,6 +3356,13 @@ export default class ChatInput {
     }) : undefined;
 
     return () => {
+      // * the chat went to another peer before this layout was put up (one laid anew in place): the new peer's layout
+      // * puts up the rest, and the Send As control made for it then replaces the one made here
+      if(!middleware()) {
+        this.destroyReplacedSendAs();
+        return;
+      }
+
       const {isMonoforum, canManageDirectMessages, monoforumThreadId} = this.chat;
       // console.warn('[input] finishpeerchange start');
 
@@ -3321,7 +3415,7 @@ export default class ChatInput {
         }
       }
 
-      previousSendAs?.destroy();
+      this.destroyReplacedSendAs();
       setSendAsCallback?.();
       replyKeyboard?.setPeer(peerId);
       sendMenu?.setPeerParams({peerId, isPaid: !!this.chat.starsAmount});
@@ -3507,6 +3601,7 @@ export default class ChatInput {
       });
 
       this.peerChanging = false;
+      this.laidOutPeerId = peerId;
       this.refreshStreamStoppable();
       // after the chat is shown, never on its way: the count comes with the list
       if(this.isWelcomeComposer) void this.updateWelcomeMessagesLimit(true);
@@ -3588,12 +3683,30 @@ export default class ChatInput {
     this.btnSendGift.classList.toggle('hide', isBot || !this.shouldShowGiftButton(userFull, globalPrivacy));
   }
 
+  /**
+   * The bot's commands or menu button changed while its chat is open (updateBotCommands, updateBotMenuButton). Not before
+   * the composer is laid out for it: until then it shows the chat being left, and the layout draws them from the profile
+   * it read
+   */
+  private async refreshBotCommands(peerId: PeerId) {
+    const isOpening = () => this.peerChanging || this.laidOutPeerId !== peerId;
+    if(!this.chat.isBot || !this.botCommandsToggle || isOpening()) {
+      return;
+    }
+
+    const userFull = await this.managers.appProfileManager.getCachedFullUser(peerId.toUserId());
+    if(userFull && this.chat?.peerId === peerId && !isOpening()) {
+      this.updateBotCommands(userFull);
+    }
+  }
+
   private updateBotCommands(userFull: UserFull.userFull, skipAnimation?: boolean) {
     const botInfo = userFull.bot_info;
     const menuButton = botInfo?.menu_button;
     this.hasBotCommands = !!botInfo?.commands?.length;
     this.botMenuButton = menuButton?._ === 'botMenuButton' ? menuButton : undefined;
-    if(this.botMenuButton && this.botCommandsIcon.classList.contains('state-back')) {
+    // * the open list closes when a menu button takes its place, or when the bot has no commands left for it to show
+    if((this.botMenuButton || !this.hasBotCommands) && this.botCommandsIcon.classList.contains('state-back')) {
       this.botCommands.toggle(true);
     }
     replaceContent(this.botCommandsView, this.botMenuButton ? wrapEmojiText(this.botMenuButton.text) : '');
@@ -3626,6 +3739,9 @@ export default class ChatInput {
 
     const isInputEmpty = this.isInputEmpty();
     const show = isNeeded && (isInputEmpty || !!botMenuButton);
+    // * one going while it holds a keyboard user's focus (the bot took its last command or its menu button away) gives
+    // * the focus to the field, not to the page
+    if(Modes.a11y && !show && botCommandsToggle.contains(botCommandsToggle.ownerDocument.activeElement)) this.focusMessageInput();
     if(Modes.a11y) botCommandsToggle.tabIndex = show ? 0 : -1;
     botCommandsToggle.setAttribute('aria-hidden', '' + !show);
     if(!isNeeded) {
@@ -3700,8 +3816,10 @@ export default class ChatInput {
       // * a reply that costs Stars shows its price below instead, over the stealth mode countdown too:
       // * as Android has it, what a message costs is said before it is sent
       const stealthModeActiveUntilDate = this.chat.stealthMode?.active_until_date || 0;
-      if(stealthModeActiveUntilDate > tsNow(true)) {
-        const {element, dispose} = slowModeTimer(() => stealthModeActiveUntilDate - tsNow(true));
+      // * the date is the server's: what is left of it is told by the server's clock, as it is at each tick
+      const getStealthModeLeft = () => stealthModeActiveUntilDate - getServerTime();
+      if(getStealthModeLeft() > 0) {
+        const {element, dispose} = slowModeTimer(getStealthModeLeft);
         key = 'Stories.StealthMode.Placeholder';
         args = [element];
         this.placeholderParamsMiddlewareHelper.get().onClean(dispose);
@@ -4627,7 +4745,7 @@ export default class ChatInput {
 
     const allowGuestChat = this.canSendGuestChat();
     if(!foundHelper) {
-      const inlineMatch = value.match(/^@([a-zA-Z\\d_]{3,32})\s/);
+      const inlineMatch = matchInlineBotQuery(value);
       // * a leading @guestbot is not an inline query — it's a plain, sendable guest-chat message,
       // * so keep the composer in normal send mode instead of opening the inline results panel
       if(inlineMatch && !(allowGuestChat && this.knownGuestBots.has(inlineMatch[1].toLowerCase()))) {
@@ -4731,7 +4849,8 @@ export default class ChatInput {
     const chatId = peerId.toChatId();
     const chat = await managers.appChatsManager.getChat(chatId) as MTChat.channel;
 
-    if(!chat.pFlags.slowmode_enabled) {
+    // * the creator and the admins are not held by slow mode, as on the server and in tdesktop
+    if(!chat.pFlags.slowmode_enabled || chat.pFlags.creator || chat.admin_rights) {
       return false;
     }
 
@@ -4749,7 +4868,7 @@ export default class ChatInput {
         return false;
       }
 
-      const getLeftDuration = () => Math.max(0, (chatFull.slowmode_next_send_date || 0) - tsNow(true));
+      const getLeftDuration = () => Math.max(0, (chatFull.slowmode_next_send_date || 0) - getServerTime());
       if(!getLeftDuration()) {
         return false;
       }
@@ -4988,6 +5107,7 @@ export default class ChatInput {
 
     const forwarding = copy(this.forwarding);
     const videoTimestamp = this.forwardingVideoTimestamp;
+    const withMyScore = this.forwardingWithMyScore;
     const helperFunc = this.helperFunc;
     this.clearHelper();
     this.updateSendBtn();
@@ -5006,7 +5126,8 @@ export default class ChatInput {
         }
       },
       undefined,
-      videoTimestamp
+      videoTimestamp,
+      withMyScore
     );
   }
 
@@ -5327,7 +5448,7 @@ export default class ChatInput {
     /** media of its own, one message sent after the text: a story shared with a comment */
     media?: InputMedia,
     sendTextParams?: Parameters<AppMessagesManager['sendText']>[0],
-    forwardParams?: Pick<Parameters<AppMessagesManager['forwardMessages']>[0], 'dropAuthor' | 'dropCaptions' | 'videoTimestamp'>,
+    forwardParams?: Pick<Parameters<AppMessagesManager['forwardMessages']>[0], 'dropAuthor' | 'dropCaptions' | 'videoTimestamp' | 'withMyScore'>,
     slowModeParams: Pick<Parameters<typeof ChatInput['showSlowModeTooltipIfNeeded']>[0], 'peerId' | 'managers' | 'element'>,
     paidMessageInterceptor?: PaidMessagesInterceptor,
     ephemeral?: boolean,
@@ -5566,11 +5687,11 @@ export default class ChatInput {
 
   /** the AI editor's request saved to be made on every message the field sends in this chat, its topic or conversation */
   public getAiSendStyle(): AiSendStyle {
-    return this.chat.peerId ? readKeptAiSendStyle(appSettings.aiSendStyles?.[this.getChatAiSendStyleKey()]) : undefined;
+    return this.chat.peerId ? readKeptAiSendStyle(appState.aiSendStyles?.[this.getChatAiSendStyleKey()]) : undefined;
   }
 
   public setAiSendStyle(style: AiSendStyle | undefined) {
-    setAppSettings('aiSendStyles', this.getChatAiSendStyleKey(), keepAiSendStyle(style));
+    setAppState('aiSendStyles', this.getChatAiSendStyleKey(), keepAiSendStyle(style));
   }
 
   /**
@@ -5819,7 +5940,8 @@ export default class ChatInput {
           this.forwardElements &&
           this.forwardElements.hideSender.checkboxField.checked,
         dropCaptions: !this.forwardingKeepsAuthor && this.isDroppingCaptions(),
-        videoTimestamp: this.forwardingVideoTimestamp
+        videoTimestamp: this.forwardingVideoTimestamp,
+        withMyScore: this.forwardingWithMyScore || undefined
       } : undefined,
       sendTextParams: {
         noWebPage: this.noWebPage,
@@ -6261,7 +6383,7 @@ export default class ChatInput {
 
     const payload: SuggestedPostPayload = {
       stars: message.suggested_post?.price?._ === 'starsAmount' ? +message.suggested_post.price.amount : undefined,
-      timestamp: message.suggested_post?.schedule_date && message.suggested_post.schedule_date * 1000 > Date.now() ?
+      timestamp: message.suggested_post?.schedule_date && message.suggested_post.schedule_date > getServerTime() ?
         message.suggested_post.schedule_date :
         undefined,
       changeMid: message.mid,
@@ -6287,7 +6409,7 @@ export default class ChatInput {
     }
   }
 
-  public initMessagesForward(fromPeerIdsMids: {[fromPeerId: PeerId]: number[]}, videoTimestamp?: number) {
+  public initMessagesForward(fromPeerIdsMids: {[fromPeerId: PeerId]: number[]}, videoTimestamp?: number, withMyScore?: boolean) {
     // * forwarded into this very chat: the composer the theme picker stands in for is needed
     this.chat.themeChooser?.close();
     const f = async() => {
@@ -6413,6 +6535,7 @@ export default class ChatInput {
       this.setCurrentHover(this.forwardHover, newReply);
       this.forwarding = fromPeerIdsMids;
       this.forwardingVideoTimestamp = videoTimestamp;
+      this.forwardingWithMyScore = withMyScore;
     };
 
     f();
@@ -6624,6 +6747,7 @@ export default class ChatInput {
       this.setReplyTo(undefined);
       this.forwarding = undefined;
       this.forwardingVideoTimestamp = undefined;
+      this.forwardingWithMyScore = undefined;
       this.forwardingKeepsAuthor = false;
     }
 

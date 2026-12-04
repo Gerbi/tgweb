@@ -62,6 +62,7 @@ import type LottiePlayer from '@lib/lottie/lottiePlayer';
 import {getSendingStatusIconState, setSendingStatusIconState, settleSendingStatusIconCopy} from '@components/sendingStatusIcon';
 import {getOutgoingMessageGradientColorAt, OutgoingMessageGradientPlace, readOutgoingMessageGradient} from '@helpers/outgoingMessageGradient';
 import shallowCopy from '@helpers/dom/shallowCopy';
+import {boxAround} from '@helpers/dom/boxGeometry';
 import {
   Axes,
   bubbleShapeStyles,
@@ -87,7 +88,6 @@ import {
   getShapeTracks,
   isVisible,
   layOut,
-  makeBox,
   moveBox,
   paintShapeGradient,
   Point,
@@ -180,13 +180,6 @@ type FlightTarget = {
   /** what comes late, where it stands */
   lateIn?: HTMLElement[]
 };
-
-const boxAround = (boxes: Box[]) => makeBox(
-  Math.min(...boxes.map((box) => box.left)),
-  Math.min(...boxes.map((box) => box.top)),
-  Math.max(...boxes.map((box) => box.right)),
-  Math.max(...boxes.map((box) => box.bottom))
-);
 
 // where an element of the list will be once the list has scrolled the rest of the way to its end
 const atEnd = (rect: DOMRect, scrollToEnd: number): Box => ({
@@ -293,27 +286,37 @@ type FieldEmoji = {docId: string, picture: HTMLCanvasElement, box: Box};
  * drawn on a canvas next to it, which a copy of the field does not take along; nor does a copy of the bubble get
  * its own ones, drawn by a worker.
  */
-function getFieldEmoji(input: HTMLElement): FieldEmoji[] {
+export function getFieldEmoji(input: HTMLElement): FieldEmoji[] {
   const placeholders = Array.from(input.querySelectorAll<HTMLElement>('.custom-emoji-placeholder'));
   const renderer = placeholders.length ? input.previousElementSibling : undefined;
-  const source = renderer?.matches('custom-emoji-renderer-element') && renderer.querySelector('canvas');
-  if(!source?.width || !source.height) {
+  // * a field taller than a band has a canvas a band (`@helpers/dom/nearBands`): an emoji is taken from the one it is on
+  const sources = renderer?.matches('custom-emoji-renderer-element') ?
+    Array.from(renderer.querySelectorAll('canvas')).filter((canvas) => canvas.width && canvas.height) :
+    [];
+  if(!sources.length) {
     return [];
   }
 
-  const sourceRect = source.getBoundingClientRect();
-  const scaleX = source.width / sourceRect.width;
-  const scaleY = source.height / sourceRect.height;
+  const sourceRects = sources.map((source) => source.getBoundingClientRect());
+  // * the bands are drawn at one scale
+  const scaleX = sources[0].width / sourceRects[0].width;
+  const scaleY = sources[0].height / sourceRects[0].height;
   return placeholders.map((placeholder) => {
     const box = toBox(placeholder.getBoundingClientRect());
     const picture = document.createElement('canvas');
     picture.width = Math.max(1, Math.round(boxWidth(box) * scaleX));
     picture.height = Math.max(1, Math.round(boxHeight(box) * scaleY));
-    picture.getContext('2d').drawImage(
-      source,
-      (box.left - sourceRect.left) * scaleX, (box.top - sourceRect.top) * scaleY, picture.width, picture.height,
-      0, 0, picture.width, picture.height
-    );
+    const context = picture.getContext('2d');
+    // * one on the line between two bands is half on each: what is outside a canvas is left out of what it gives
+    sources.forEach((source, index) => {
+      const sourceRect = sourceRects[index];
+      if(box.top >= sourceRect.bottom || box.bottom <= sourceRect.top) return;
+      context.drawImage(
+        source,
+        (box.left - sourceRect.left) * scaleX, (box.top - sourceRect.top) * scaleY, picture.width, picture.height,
+        0, 0, picture.width, picture.height
+      );
+    });
     return {docId: placeholder.dataset.docId, picture, box};
   });
 }

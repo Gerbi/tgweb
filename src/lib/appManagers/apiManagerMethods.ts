@@ -7,6 +7,7 @@ import rootScope from '@lib/rootScope';
 import {UserAuth} from '@appManagers/constants';
 import {MTMessage} from '@lib/mtproto/networker';
 import LIMIT_DEFAULTS from '@config/limitDefaults';
+import forgetFailedRequest from '@helpers/forgetFailedRequest';
 
 type HashResult = {
   hash: number,
@@ -24,6 +25,10 @@ export type ApiLimitType = 'pin' | 'folderPin' | 'folders' |
   'chatlistsJoined' | 'chatlistInvites' | 'channels' | 'links' |
   'gifs' | 'folderPeers' | 'uploadFileParts' | 'recommendedChannels' |
   'savedPin';
+
+// * a single-process request overwritten by a newer one with its key answers with the newer one - also once the newer
+// * one is done and gone from the map, or its older reply would be processed after the fresh one
+const SUPERSEDED_BY: WeakMap<Promise<any>, Promise<any>> = new WeakMap();
 
 export default abstract class ApiManagerMethods extends AppManager {
   private afterMessageIdTemp: number;
@@ -143,6 +148,16 @@ export default abstract class ApiManagerMethods extends AppManager {
             hash,
             result
           };
+        } else if(cached) {
+          // * an answer with no hash (a list emptied of all) is not kept under the hash of the one before: a later
+          // NotModified for that hash — the same list back — would give this one instead. It is kept under hash 0, which
+          // asks as no hash does, so a request asked anew (no hash) still goes on its own rather than joining one asked
+          // as usual. One a later answer kept meanwhile stays
+          if(this.hashes[method][queryJSON] === cached) {
+            cached = this.hashes[method][queryJSON] = {hash: 0, result};
+          } else {
+            cached = undefined;
+          }
         }
 
         if(o.processResult) {
@@ -188,9 +203,11 @@ export default abstract class ApiManagerMethods extends AppManager {
       return oldPromise;
     }
 
+    // * the newest request with this key: one on its way - in the method's map as it is now, which is another one
+    // * once this one emptied and went - else the one that overwrote this one, if that is done already
     const getNewPromise = () => {
-      const promise = map.get(cacheKey);
-      return promise === p ? undefined : promise;
+      const promise = cache[method]?.get(cacheKey);
+      return promise && promise !== p ? promise : SUPERSEDED_BY.get(p);
     };
 
     const originalPromise = this.invokeApi(method, params, options);
@@ -221,6 +238,10 @@ export default abstract class ApiManagerMethods extends AppManager {
     });
 
     map.set(cacheKey, p);
+    if(oldPromise) {
+      SUPERSEDED_BY.set(oldPromise, p);
+    }
+
     return p;
   }
 
@@ -277,6 +298,11 @@ export default abstract class ApiManagerMethods extends AppManager {
     }, (error) => {
       item.error = error;
     });
+
+    // * a failure is kept no longer than an answer: with no time to keep it for, the next call asks again
+    if(!timeout) {
+      forgetFailedRequest(promise, () => cache[queryJSON]?.promise, () => delete cache[queryJSON]);
+    }
 
     item = cache[queryJSON] = {
       timestamp: Date.now(),

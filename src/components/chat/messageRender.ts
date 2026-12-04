@@ -15,7 +15,7 @@ import Icon from '@components/icon';
 import {createPeerTitleElement} from '@components/peerTitle';
 import wrapReply from '@components/wrappers/reply';
 import Chat from '@components/chat/chat';
-import {ChatType, isHistoryMessage} from './chatType';
+import {ChatType, isHistoryMessage, translatesMessage} from './chatType';
 import RepliesElement from '@components/chat/replies';
 import ChatBubbles from '@components/chat/bubbles';
 import getFwdFromName from '@appManagers/utils/messages/getFwdFromName';
@@ -58,21 +58,23 @@ const makeScheduleRepeatPeriod = (period: number) => {
   return span;
 };
 
-const makeEdited = () => {
-  const edited = document.createElement('i');
-  edited.classList.add('time-edited', 'time-part');
-  _i18n(edited, 'EditedMessage');
-  return edited;
+// * a word beside the message's time: "edited", "updated", "imported"
+const makeTimeBadge = (className: string, key: LangPackKey) => {
+  const badge = document.createElement('i');
+  badge.classList.add(className, 'time-part');
+  _i18n(badge, key);
+  return badge;
 };
+
+const makeEdited = () => makeTimeBadge('time-edited', 'EditedMessage');
+
+// * a message of an imported history says so: its author and date are whatever the uploaded file says (tdesktop's
+// * `lng_imported` beside the time, Android's `ImportedMessage`)
+const makeImported = () => makeTimeBadge('time-imported', 'ImportedMessage');
 
 // layer 229: an ordinary message an ephemeral one is standing in for says "updated" where an
 // edited one would say "edited" (tdesktop's `Data::Flag::Updated`).
-const makeUpdated = () => {
-  const updated = document.createElement('i');
-  updated.classList.add('time-edited', 'time-part');
-  _i18n(updated, 'Ephemeral.Updated');
-  return updated;
-};
+const makeUpdated = () => makeTimeBadge('time-edited', 'Ephemeral.Updated');
 
 // * when the `message_primary_edited_date` app config flag is on, the edited badge is
 // * replaced by the actual edit time ("edited at HH:MM" / "edited on <date> at HH:MM")
@@ -170,14 +172,20 @@ export const fireMessageEffect = ({e, isOut, element, middleware, scrollable, ef
   }
 
   element.dataset.playing = '1';
+  const release = () => {
+    delete element.dataset.playing;
+  };
 
   rootScope.managers.appReactionsManager.getAvailableEffect(effectId).then(async(availableEffect) => {
     const {doc, thumb: fullThumb} = await getDocForEffect(availableEffect);
-    if(!middleware()) return;
+    if(!middleware()) {
+      release();
+      return;
+    }
 
     // * the effect flies from the message's side of the chat toward the middle; RTL swaps the sides
     const isOnRight = !!isOut !== I18n.getIsRTL();
-    const {animationDiv} = wrapStickerAnimation({
+    const {animationDiv, stickerPromise} = wrapStickerAnimation({
       doc,
       middleware,
       side: isOnRight ? 'right' : 'left',
@@ -187,14 +195,19 @@ export const fireMessageEffect = ({e, isOut, element, middleware, scrollable, ef
       scrollable,
       fullThumb: getStickerEffectThumb(doc),
       addOffsetX: 40,
-      onUnmount: () => {
-        delete element.dataset.playing;
-      }
+      onUnmount: release
     });
+
+    // * onUnmount is not called when the animation never loaded
+    stickerPromise.catch(release);
 
     if(isOut !== undefined && !isOnRight) {
       animationDiv.classList.add('reflect-x');
     }
+  }).catch((err) => {
+    // * a failed load must not leave the effect unplayable
+    release();
+    console.error('message effect failed', err);
   });
 
   e && cancelEvent(e);
@@ -301,6 +314,7 @@ export namespace MessageRender {
     const date = new Date(timestamp * 1000);
 
     let editedSpan: HTMLElement,
+      importedSpan: HTMLElement,
       effectSpan: HTMLElement;
     // sponsoredSpan: HTMLElement;
     // reactionsElement: ReactionsElement,
@@ -330,6 +344,10 @@ export namespace MessageRender {
     if(isMessage) {
       title += (message.edit_date && !message.pFlags.edit_hide ? `\nEdited: ${getFullDate(new Date(message.edit_date * 1000))}` : '') +
         (fwdFrom ? `\nOriginal: ${getFullDate(new Date(fwdFrom.saved_date || fwdFrom.date * 1000))}` : '');
+      // * the import comes first, as in tdesktop's tooltip: the dates below are the file's
+      if(fwdFrom?.pFlags?.imported) {
+        title = I18n.format('ImportedInfo', true) + '\n\n' + title;
+      }
 
       const messageMedia = message.media;
       if(messageMedia?._ === 'messageMediaDice' && messageMedia.game_outcome) {
@@ -400,6 +418,10 @@ export namespace MessageRender {
         args.unshift(editedSpan = makeEdited());
       }
 
+      if(fwdFrom?.pFlags?.imported) {
+        args.unshift(importedSpan = makeImported());
+      }
+
       if(chatType !== ChatType.Pinned && message.pFlags.pinned) {
         const i = Icon('pinnedchat_filled', 'time-icon', 'time-pinned', 'time-part');
         args.unshift(i);
@@ -457,6 +479,9 @@ export namespace MessageRender {
       clonedArgs[clonedArgs.indexOf(editedSpan)] = isAnchoredEphemeralMessage(message) ?
         makeUpdated() :
         makeEdited();
+    }
+    if(importedSpan) {
+      clonedArgs[clonedArgs.indexOf(importedSpan)] = makeImported();
     }
     // if(sponsoredSpan) {
     //   clonedArgs[clonedArgs.indexOf(sponsoredSpan)] = makeSponsored();
@@ -699,7 +724,8 @@ export namespace MessageRender {
       replyHeader: replyTo,
       useHighlightingColor: isStandaloneMedia,
       colorAsOut: isOut,
-      canTranslate: originalMessage && !isReplyFromAnotherPeer ? !originalMessage.pFlags.out : undefined,
+      canTranslate: !!originalMessage && !isReplyFromAnotherPeer &&
+        translatesMessage(chat.type, originalMessage as Message.message),
       loadPromises: replyLoadPromises
     });
     replySources.set(container, source);

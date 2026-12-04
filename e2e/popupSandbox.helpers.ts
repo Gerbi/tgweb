@@ -1,4 +1,4 @@
-import {expect, type Page} from '@playwright/test';
+import {expect, type Locator, type Page} from '@playwright/test';
 
 type Story = {id: string, title: string, group: string, surface?: string};
 /** One recorded `rootScope.managers` call — what the sandbox answered, or did not. */
@@ -18,8 +18,11 @@ declare global {
       calls(): ManagerCall[],
       unhandled(): ManagerCall[]
     };
-    /** Where `openStory` parks the outcome for the poller below to pick up. */
+    /** Where `openStory` (or any work started the same way) parks the outcome for `waitForPageOutcome`. */
     popupSandboxOutcome: {error: string} | undefined;
+    /** What `addFullScreenTarget` puts in full screen, and what has been in full screen since, `none` for leaving it */
+    fullScreenTarget: HTMLElement;
+    fullScreenEntries: string[];
   }
 }
 
@@ -48,6 +51,11 @@ export async function fontsLoaded(page: Page) {
   await page.waitForFunction(() => [...document.fonts].every((face) => face.status !== 'loading'));
 }
 
+/** Two frames of the page: what a change set off has been laid out and painted */
+export function nextFrames(page: Page) {
+  return page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 /** waits until nothing in the popup `selector` finds runs an animation: it has slid in, and what fades in has */
 export function popupSettled(page: Page, selector = '.popup') {
   return page.waitForFunction((selector) => document.querySelector(selector)
@@ -59,6 +67,19 @@ export function popupSettled(page: Page, selector = '.popup') {
  * `a11y` turns the keyboard and screen-reader layer on (`?a11y=1`) — every accessibility and
  * focus suite asks for it, since it is off by default.
  */
+/**
+ * The wallet's card and gems drawn flat, without WebGL: the software one here takes a third of a second a frame. Before
+ * the page loads.
+ */
+export async function withoutWebGL(page: Page) {
+  await page.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(this: HTMLCanvasElement, type: string, ...args: any[]) {
+      return /webgl/.test(type) ? null : getContext.call(this, type, ...args);
+    } as typeof getContext;
+  });
+}
+
 export async function preparePopupSandbox(page: Page, keepPanel = true, {a11y = false}: {a11y?: boolean} = {}) {
   await page.goto(a11y ? '/?popups=1&a11y=1' : '/?popups=1');
   await page.waitForFunction(() => !!window.popupSandbox, null, {timeout: 30_000});
@@ -97,13 +118,47 @@ export async function openStory(page: Page, id: string): Promise<string> {
     );
   }, id);
 
-  const deadline = Date.now() + OPEN_TIMEOUT;
+  return waitForPageOutcome(page);
+}
+
+/** The Stars payment popup a story (`transaction/…`: a receipt, a prompt) opens, once it is shown (within `timeout`, ms) */
+export async function openStarsReceipt(page: Page, id: string, timeout?: number) {
+  expect(await openStory(page, id)).toBeNull();
+  const popup = page.locator('.popup-stars-pay.active');
+  await expect(popup).toBeVisible({timeout});
+  return popup;
+}
+
+/** The worker telling the tab the server's clock less this device's (seconds) has changed */
+export function setServerTimeOffset(page: Page, offset: number) {
+  return page.evaluate(async(offset) => {
+    const {default: rootScope} = await window.e2eImport('/src/lib/rootScope.ts');
+    rootScope.dispatchEventSingle('server_time_offset', offset);
+  }, offset);
+}
+
+/**
+ * The message the work a synchronous evaluate started threw with, or null, once it parked its outcome
+ * in `window.popupSandboxOutcome` (cleared before it started) - polled for the reason `openStory` gives.
+ */
+export async function waitForPageOutcome(page: Page, timeout = OPEN_TIMEOUT): Promise<string> {
+  const deadline = Date.now() + timeout;
   for(;;) {
     const outcome = await page.evaluate(() => window.popupSandboxOutcome);
     if(outcome) return outcome.error;
-    if(Date.now() > deadline) return `did not settle within ${OPEN_TIMEOUT}ms`;
+    if(Date.now() > deadline) return `did not settle within ${timeout}ms`;
     await page.waitForTimeout(20);
   }
+}
+
+/** How many of a canvas's pixels are painted: not wholly transparent. */
+export function countPaintedPixels(canvas: Locator) {
+  return canvas.evaluate((canvas: HTMLCanvasElement) => {
+    const {data} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+    let painted = 0;
+    for(let i = 3; i < data.length; i += 4) if(data[i]) ++painted;
+    return painted;
+  });
 }
 
 /**
@@ -157,4 +212,46 @@ export function parseColor(value: string) {
   if(srgb) return [+srgb[1], +srgb[2], +srgb[3], srgb[4] === undefined ? 1 : +srgb[4]];
   const rgb = value.match(/rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)/);
   return [+rgb[1] / 255, +rgb[2] / 255, +rgb[3] / 255, rgb[4] === undefined ? 1 : +rgb[4]];
+}
+
+// * interface animations off; the body's classes tell the stylesheet so (the sandbox runs no `appImManager` to put them on)
+export function turnAnimationsOff(page: Page) {
+  return page.evaluate(() => {
+    (window as any).liteMode.isAvailable = () => false;
+    document.body.classList.remove('animation-level-1', 'animation-level-2');
+    document.body.classList.add('animation-level-0');
+  });
+}
+
+// * something of the page that goes full screen on a click (a frame, like a Mini App's own, or a block of the page),
+// * or on the key F, for when a popup is over everything
+export async function addFullScreenTarget(page: Page, kind: 'frame' | 'block') {
+  await page.evaluate((kind) => {
+    const target = document.createElement(kind === 'frame' ? 'iframe' : 'div');
+    if(target instanceof HTMLIFrameElement) {
+      target.allowFullscreen = true;
+      target.srcdoc = '<p>A page of its own</p>';
+    } else {
+      target.textContent = 'A block of the page';
+    }
+
+    const button = document.createElement('button');
+    button.id = 'go-full-screen';
+    button.textContent = 'Full screen';
+    button.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 100000';
+    button.onclick = () => target.requestFullscreen();
+    window.addEventListener('keydown', (e) => e.key === 'f' && target.requestFullscreen(), true);
+
+    window.fullScreenTarget = target;
+    window.fullScreenEntries = [];
+    document.addEventListener('fullscreenchange', () => {
+      window.fullScreenEntries.push(document.fullscreenElement?.tagName ?? 'none');
+    });
+    document.body.append(target, button);
+  }, kind);
+}
+
+export async function goFullScreen(page: Page) {
+  await page.click('#go-full-screen');
+  await page.waitForFunction(() => document.fullscreenElement === window.fullScreenTarget);
 }

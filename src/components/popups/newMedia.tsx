@@ -47,7 +47,7 @@ import wrapMediaSpoiler, {
 import {MiddlewareHelper} from '@helpers/middleware';
 import animationIntersector, {AnimationItemGroup} from '@components/animationIntersector';
 import scaleMediaElement from '@helpers/canvas/scaleMediaElement';
-import photoUploadPreparation, {PHOTO_COMPRESSED_QUALITY, PHOTO_HEAVY_BYTES, PHOTO_MAX_BYTES} from '@helpers/canvas/photoUploadPreparation';
+import photoUploadPreparation, {encodePreparedPhoto, isValidPhotoDimensions, PHOTO_COMPRESSED_QUALITY, PHOTO_HEAVY_BYTES} from '@helpers/canvas/photoUploadPreparation';
 import {doubleRaf, fastRafPromise} from '@helpers/schedulers';
 import defineNotNumerableProperties from '@helpers/object/defineNotNumerableProperties';
 import {DocumentAttribute, DraftMessage, MessageEntity, Photo, PhotoSize} from '@layer';
@@ -266,6 +266,8 @@ export default function showNewMediaPopup(
   const pendingEditResults = new WeakMap<File, MediaEditorFinalResult>;
   const convertedFiles = new WeakMap<File, {file: File, width: number, height: number, duration: number}>;
   const failedConversions = new WeakSet<File>;
+  // * images whose sides the server takes for no photo's (isValidPhotoDimensions): files, whatever is chosen
+  const notPhotoFiles = new WeakSet<File | MyDocument>;
   const fileConversions = new Map<File, {promise: Promise<void>, progress: Signal<number>, info: Promise<{width: number, height: number} | undefined>}>;
   // * heavy work (conversions) waits for this so it doesn't jank the open animation
   const openAnimationDeferred = deferredPromise<void>();
@@ -312,12 +314,13 @@ export default function showNewMediaPopup(
   function createStarsState() {
     const [store, set] = createStore({
       hasMessage: false,
-      isGrouped: true,
+      isSplit: false,
       attachedFiles: files.length,
       starsAmount: chat.starsAmount || 0
     });
 
-    const shouldCountMessage = () => +store.hasMessage * +(!store.isGrouped && store.attachedFiles > 1);
+    // * the caption is a message of its own only when the files go out in several batches (see performSend)
+    const shouldCountMessage = () => +store.hasMessage * +store.isSplit;
     const totalMessages = createMemo(() => +shouldCountMessage() + store.attachedFiles);
     const totalStars = createMemo(() => store.starsAmount * totalMessages());
 
@@ -468,6 +471,8 @@ export default function showNewMediaPopup(
       } else if(currentDraft) {
         wasDraft = currentDraft;
         draft = draftTextWithEntities(wasDraft);
+        // * the field takes the draft silently, so onInput below never reports it
+        starsState.set({hasMessage: !!draft.text.trim()});
 
         chat.input.messageInputField.value = '';
       }
@@ -622,7 +627,7 @@ export default function showNewMediaPopup(
   // * a convertible .mov counts as media right away — it becomes an mp4 video
   // * by send time, even in browsers that can't play video/quicktime natively
   function isMediaFile(file: File | MyDocument) {
-    return MEDIA_MIME_TYPES_SUPPORTED.has(getFileMimeType(file)) || canConvertMov(file);
+    return !notPhotoFiles.has(file) && (MEDIA_MIME_TYPES_SUPPORTED.has(getFileMimeType(file)) || canConvertMov(file));
   }
 
   function isVisualRichMessageFile(file: File | MyDocument) {
@@ -637,6 +642,10 @@ export default function showNewMediaPopup(
   // * they go out as documents
   function hasUnpayableMedia() {
     return !!gifDocument || files.some((file) => {
+      if(notPhotoFiles.has(file)) {
+        return true;
+      }
+
       const mimeType = getFileMimeType(file);
       if(mimeType === 'image/gif') {
         return !convertedFiles.has(file) && !canConvertGif(file);
@@ -830,7 +839,9 @@ export default function showNewMediaPopup(
     const media: SendFileParams[] = [], files: SendFileParams[] = [], audio: SendFileParams[] = [];
     willAttach.sendFileDetails.forEach((d) => {
       // * a convertible .mov counts as its converted form — an mp4 video
-      if(mimeTypes.has(getFileMimeType(d.file)) || (mimeTypes.has('video/mp4') && canConvertMov(d.file))) {
+      if(notPhotoFiles.has(d.file)) {
+        files.push(d);
+      } else if(mimeTypes.has(getFileMimeType(d.file)) || (mimeTypes.has('video/mp4') && canConvertMov(d.file))) {
         media.push(d);
       } else if(AUDIO_MIME_TYPES_SUPPORTED.has(getFileMimeType(d.file) as any)) {
         audio.push(d);
@@ -903,7 +914,6 @@ export default function showNewMediaPopup(
   function changeGroup(group: boolean) {
     willAttach.group = group;
     attachFiles();
-    starsState.set({isGrouped: group});
   }
 
   function changeSpoilers(toggle: boolean) {
@@ -1074,7 +1084,8 @@ export default function showNewMediaPopup(
           [() => !isMediaFile(params.file), 'GlobalAttachDocumentsRestricted', 'send_docs']
         ];
 
-        if(isMedia) {
+        // * a file of its own among the media is a document to the rights too
+        if(isMedia && !notPhotoFiles.has(params.file)) {
           a.unshift(
             [IMAGE_MIME_TYPES_SUPPORTED, 'GlobalAttachPhotoRestricted', 'send_photos'],
             [() => isVideoFile() && params.isAnimated, 'GlobalAttachGifRestricted', 'send_gifs'],
@@ -1135,8 +1146,11 @@ export default function showNewMediaPopup(
       sendingParams.ephemeralReceiverId = undefined;
     }
 
+    // * counted from what the loop below is about to send, not from what the badge was last told:
+    // * every file is a message, and so is the caption when the files go out in several batches
+    const messageCount = length + +(!!caption.trim() && messagesCount() > 1);
     const preparedPaymentResult = !isEphemeral && !input.editMsgId ?
-      await input.paidMessageInterceptor.prepareStarsForPayment(starsState.totalMessages()) :
+      await input.paidMessageInterceptor.prepareStarsForPayment(messageCount) :
       undefined;
     if(preparedPaymentResult === PAYMENT_REJECTED) return;
     sendingParams.confirmedPaymentResult = preparedPaymentResult;
@@ -1164,7 +1178,9 @@ export default function showNewMediaPopup(
           width: params.editResult?.width || params.width,
           height: params.editResult?.height || params.height,
           spoiler: isPaidMedia ? undefined : !!params.mediaSpoiler,
-          editResult: undefined as MediaEditorFinalResult
+          editResult: undefined as MediaEditorFinalResult,
+          // * a file of its own among the media
+          ...(notPhotoFiles.has(params.file) ? {isMedia: false} : {})
         };
       });
 
@@ -1195,7 +1211,7 @@ export default function showNewMediaPopup(
             entities,
             invertMedia: willAttach.invertMedia,
             scheduleDate: sendingParams.scheduleDate,
-            isMedia
+            isMedia: notPhotoFiles.has(sendFileParams[0].file) ? undefined : isMedia
           },
           sendFileDetails: d[0]
         });
@@ -1223,28 +1239,14 @@ export default function showNewMediaPopup(
     mimeType: MTMimeType,
     fileSize: number,
     objectURLs: ObjectURLScope,
-    convertIncompatible?: boolean
+    convertIncompatible?: boolean,
+    // * what is sent, not a preview of a file that goes out as it is: put on white, JPEG has no alpha
+    opaque?: boolean
   ) {
     const preparation = photoUploadPreparation(image.naturalWidth, image.naturalHeight, mimeType, fileSize, convertIncompatible);
     let url = image.src, scaledBlob: Blob;
     if(preparation) {
-      const encode = (quality?: number) => scaleMediaElement({
-        ...preparation,
-        media: image,
-        // Whatever came in, what leaves is JPEG: it is the only encoding every
-        // re-encode reason wants (a resized photo, a flattened heavy PNG, a
-        // format the server has no use for) and the only one every browser can
-        // produce — canvas encoding to e.g. image/heic yields nothing at all.
-        mimeType: 'image/jpeg',
-        quality
-      });
-
-      // Only drop quality when compressing a heavy image; a plain >2560 resize or
-      // a format conversion keeps the default (near-lossless) quality.
-      let {blob} = await encode(preparation.quality);
-      if(preparation.quality === undefined && blob.size > PHOTO_MAX_BYTES) {
-        ({blob} = await encode(PHOTO_COMPRESSED_QUALITY));
-      }
+      const {blob} = await encodePreparedPhoto(image, preparation, opaque);
 
       scaledBlob = blob;
       objectURLs.release(url);
@@ -1359,7 +1361,7 @@ export default function showNewMediaPopup(
     mountItemProgress(itemDiv, conversion.progress, conversion.promise);
   }
 
-  async function attachMedia(params: SendFileParams) {
+  async function attachMedia(params: SendFileParams): Promise<void> {
     const {itemDiv} = params;
     itemDiv.classList.add('popup-item-media');
 
@@ -1426,6 +1428,9 @@ export default function showNewMediaPopup(
           addVideoTime();
         } else {
           await putEditedImage(result.blob, true);
+          if(!isValidPhotoDimensions(params.width, params.height)) {
+            return attachNotPhoto(params);
+          }
         }
       } else {
         await putEditedImage(editResult.preview);
@@ -1555,7 +1560,11 @@ export default function showNewMediaPopup(
       await renderImageFromUrlPromise(img, url);
 
       const mimeType = getFileMimeType(params.file) as MTMimeType;
-      const scaled = await scaleImageForTelegram(img, mimeType, file.size, params.objectURLs, true);
+      if(mimeType !== 'image/gif' && !isValidPhotoDimensions(img.naturalWidth, img.naturalHeight)) {
+        return attachNotPhoto(params);
+      }
+
+      const scaled = await scaleImageForTelegram(img, mimeType, file.size, params.objectURLs, true, true);
       if(scaled) {
         params.objectURL = scaled.url;
         params.scaledBlob = scaled.blob;
@@ -1811,6 +1820,20 @@ export default function showNewMediaPopup(
     cachedMediaEditorFiles.set(editedBlob, result);
 
     return result;
+  }
+
+  // * an image the server takes for no photo's is shown and sent as a file from now on, as if picked so
+  function attachNotPhoto(params: SendFileParams): Promise<void> {
+    notPhotoFiles.add(params.file);
+    // * the priced media must not go out free: the price comes off at once, as for an unpayable file added - not when
+    // * the items are laid out, with a Send in between
+    if(willAttach.stars) {
+      setPaidMedia(undefined);
+    }
+
+    params.itemDiv.replaceChildren();
+    params.itemDiv.classList.remove('popup-item-media');
+    return attachDocument(params);
   }
 
   async function attachDocument(params: SendFileParams): ReturnType<typeof attachMedia> {
@@ -2255,7 +2278,8 @@ export default function showNewMediaPopup(
     let foundPhotos = 0, foundVideos = 0, foundFiles = 0;
     files.forEach((file) => {
       const mimeType = getFileMimeType(file);
-      if(mimeType === 'image/gif') ++foundVideos; // gifs are sent converted to videos
+      if(notPhotoFiles.has(file)) ++foundFiles;
+      else if(mimeType === 'image/gif') ++foundVideos; // gifs are sent converted to videos
       else if(mimeType.startsWith('image/')) ++foundPhotos;
       else if(mimeType.startsWith('video/')) ++foundVideos;
       else ++foundFiles;
@@ -2312,8 +2336,13 @@ export default function showNewMediaPopup(
     });
 
     canShowActions = false;
+    const priced = !!willAttach.stars;
 
     Promise.all(promises).then(() => {
+      // * the price taken off while the items were made, for an image found no photo's once drawn (attachNotPhoto):
+      // * the spoilers it put on the items before go with it, as when an unpayable file is added
+      const dropPrice = priced && !willAttach.stars && hasUnpayableMedia();
+
       mediaContainer.replaceChildren();
       // * destroy the old items only AFTER they've left the DOM — destroying at
       // * the start of the re-render blanks the still-visible media out for the
@@ -2323,7 +2352,7 @@ export default function showNewMediaPopup(
       });
       currentFileSection = undefined;
       const filesLength = gifDocument ? 1 : files.length;
-      starsState.set({attachedFiles: filesLength, isGrouped: willAttach?.group && !hasGif()});
+      starsState.set({attachedFiles: filesLength, isSplit: messagesCount() > 1});
 
       if(!filesLength) {
         return;
@@ -2360,7 +2389,7 @@ export default function showNewMediaPopup(
 
         sendFileDetails.forEach((params) => {
           const oldParams = oldSendFileDetails.find((o) => o.file === params.file);
-          if(oldParams?.mediaSpoiler || willSendPaidMedia()) {
+          if((oldParams?.mediaSpoiler && !dropPrice) || willSendPaidMedia()) {
             applyMediaSpoiler(params, true);
           }
         });

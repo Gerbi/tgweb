@@ -149,9 +149,8 @@ export type StateSettings = {
     doNotTranslate: TranslatableLanguageISO[]
   },
   chatContextMenuHintWasShown: boolean,
-  // * the AI editor's request made on every message a chat sends, by chat, topic or direct-message conversation
-  // * (getAiSendStyleKey), as a string (keepAiSendStyle)
-  aiSendStyles: {[chatKey: string]: string},
+  // ! DEPRECATED: moved to the accounts' state, which a passcode encrypts (moveAiSendStylesToAccounts reads it)
+  aiSendStyles: State['aiSendStyles'],
   passcode: {
     enabled: boolean,
     autoLockTimeoutMins: number, // number | null is not working, gets reset after reloading the page
@@ -271,11 +270,16 @@ export type State = {
   closedReplyKeyboards: {[historyStorageKey: string]: number},
   /** Key: a history storage's, value: the message of the force reply whose answer in the field the user dropped there. */
   droppedForceReplies: {[historyStorageKey: string]: number},
+  // * the AI editor's request made on every message a chat sends, by chat, topic or direct-message conversation
+  // * (getAiSendStyleKey), as a string (keepAiSendStyle). Not in the settings: a passcode does not encrypt those
+  aiSendStyles: {[chatKey: string]: string},
   hideChatJoinRequests: {[peerId: PeerId]: number},
   botConnectionReviews: BotConnectionReview[],
   // stateId?: number, // ! DEPRECATED
   notifySettings: {[k in GlobalNotifySettingsKey]?: PeerNotifySettings.peerNotifySettings},
   confirmedWebViews: BotId[],
+  /** The bots whose games the user let pass their name and id to the game's pages. */
+  confirmedGames: BotId[],
   hiddenSimilarChannels: number[],
   appConfig: MTAppConfig,
   accountThemes: AccountThemes.accountThemes,
@@ -661,11 +665,13 @@ export const STATE_INIT: State = {
   hiddenPinnedMessages: {},
   closedReplyKeyboards: {},
   droppedForceReplies: {},
+  aiSendStyles: {},
   hideChatJoinRequests: {},
   botConnectionReviews: [],
   // stateId: nextRandomUint(32),
   notifySettings: {},
   confirmedWebViews: [],
+  confirmedGames: [],
   hiddenSimilarChannels: [],
   appConfig: {} as any,
   accountThemes: {} as any,

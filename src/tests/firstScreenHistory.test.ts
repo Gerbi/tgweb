@@ -77,6 +77,25 @@ describe('getBubbleHeightAtLeast', () => {
     }))).toBe(16 + 14); // * the intro, and a line for the quote
   });
 
+  it('counts the line breaks of inline code, and nothing for what may not wrap between them', () => {
+    // * a lower bound that drops them keeps a whole page of tall messages for a chat's first screen
+    const text = 'intro\n' + 'a\n'.repeat(99) + 'a';
+    const offset = 'intro\n'.length;
+    const afterIntro = {offset, length: text.length - offset};
+    const code: MessageEntity = {_: 'messageEntityCode', ...afterIntro};
+    const collapsedQuote: MessageEntity = {_: 'messageEntityBlockquote', pFlags: {collapsed: true}, ...afterIntro};
+    expect(getBubbleHeightAtLeast(message({text}))).toBe(101 * 16);
+    expect(getBubbleHeightAtLeast(message({text, entities: [code]}))).toBe(101 * 16);
+    expect(getBubbleHeightAtLeast(message({
+      text: 'intro ' + 'a'.repeat(1000),
+      entities: [{_: 'messageEntityCode', offset: 'intro '.length, length: 1000}]
+    }))).toBe(16);
+    // * nor for the lines of code a collapsed quote holds, whichever of the two comes first
+    for(const entities of [[code, collapsedQuote], [collapsedQuote, code]]) {
+      expect(getBubbleHeightAtLeast(message({text, entities}))).toBe(16 + 14);
+    }
+  });
+
   it('does not take the line breaks around a quote for empty lines', () => {
     const text = 'before\n\nquoted\n\nafter';
     const offset = text.indexOf('quoted');
@@ -84,6 +103,21 @@ describe('getBubbleHeightAtLeast', () => {
       text,
       entities: [{_: 'messageEntityBlockquote', pFlags: {}, offset, length: 'quoted'.length}]
     }))).toBe(2 * 16 + 14);
+  });
+
+  it('goes over a run of line breaks the text goes on after once, not once for each break', () => {
+    const breaks = '\n'.repeat(50_000);
+    const text = 'a' + breaks + 'b';
+    const pre = (length: number): MessageEntity => ({_: 'messageEntityPre', offset: 0, length, language: ''});
+    const startedAt = performance.now();
+    // * after a code block the run is the block's edge, inside one it is empty lines
+    const afterCode = getBubbleHeightAtLeast(message({text, entities: [pre(1)]}));
+    const inCode = getBubbleHeightAtLeast(message({text, entities: [pre(text.length)]}));
+    const plain = getBubbleHeightAtLeast(message({text}));
+    expect(performance.now() - startedAt).toBeLessThan(250);
+    expect(afterCode).toBe(14 + 16);
+    expect(inCode).toBe((breaks.length + 1) * 14);
+    expect(plain).toBe((breaks.length + 1) * 16);
   });
 
   it('counts a photo or a video no taller than a phone shows it', () => {

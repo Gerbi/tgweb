@@ -1,9 +1,8 @@
 // * Web A signs accounts in and out of the slots K keeps its accounts in, and knows nothing of what K keeps of
 // * them in IndexedDB: what is loaded for a slot must be of the user signed in to it now
-import {storage, states, harness, load, resetLoadState} from '@/tests/helpers/loadStateHarness';
-import {STATE_INIT} from '@config/state';
-
-const AUTH_KEY = 'ab'.repeat(256);
+import {AUTH_KEY, storage, states, common, harness, load, resetLoadState, resetOf, ALL_RESET} from '@/tests/helpers/loadStateHarness';
+import {SETTINGS_INIT, STATE_INIT} from '@config/state';
+import getAuthKeyFingerprint from '@lib/accounts/authKeyFingerprint';
 
 beforeEach(resetLoadState);
 
@@ -20,7 +19,7 @@ describe('loading the accounts after Web A', () => {
 
     const loaded = await load();
 
-    expect(loaded[1].resetStorages.size).toBe(0);
+    expect(resetOf(loaded[1])).toEqual([]);
     expect(loaded[1].state.updates).toEqual({pts: 100});
 
     expect(loaded[2].userId).toBe(20);
@@ -28,7 +27,7 @@ describe('loading the accounts after Web A', () => {
     expect(loaded[2].pushedKeys.has('userId')).toBe(true);
     expect(loaded[2].state.updates).toEqual({});
     expect(loaded[2].state.authState._).toBe('authStateSignedIn');
-    expect([...loaded[2].resetStorages.keys()].sort()).toEqual(['chats', 'dialogs', 'users']);
+    expect(resetOf(loaded[2])).toEqual(ALL_RESET);
   });
 
   test('a slot Web A signed out of is signed out here too', async() => {
@@ -44,7 +43,7 @@ describe('loading the accounts after Web A', () => {
       expect(loaded[accountNumber].userId).toBeUndefined();
       expect(loaded[accountNumber].state.authState).toEqual(STATE_INIT.authState);
       expect(loaded[accountNumber].state.updates).toEqual({});
-      expect(loaded[accountNumber].resetStorages.size).toBe(3);
+      expect(resetOf(loaded[accountNumber])).toEqual(ALL_RESET);
     }
   });
 
@@ -54,7 +53,7 @@ describe('loading the accounts after Web A', () => {
 
     const loaded = await load();
 
-    expect(loaded[1].resetStorages.size).toBe(0);
+    expect(resetOf(loaded[1])).toEqual([]);
     expect(loaded[1].state.updates).toEqual({pts: 100});
     expect(loaded[1].state.userId).toBe(1);
     expect(loaded[1].pushedKeys.has('userId')).toBe(true);
@@ -111,7 +110,41 @@ describe('loading the accounts after Web A', () => {
     expect(loaded[1].userId).toBeUndefined();
     expect(loaded[1].state.authState).toEqual({_: 'authStateSignIn'});
     expect(loaded[1].state.updates).toEqual({});
-    expect([...loaded[1].resetStorages.keys()].sort()).toEqual(['chats', 'dialogs', 'users']);
+    expect(resetOf(loaded[1])).toEqual(ALL_RESET);
+  });
+
+  test('an older version\'s settings are brought over, with what was kept beside them', async() => {
+    states.old = {
+      authState: {_: 'authStateSignIn'},
+      settings: {...SETTINGS_INIT, notifications: {...SETTINGS_INIT.notifications, sound: true}},
+      chatContextMenuHintWasShown: true
+    };
+
+    const loaded = await load();
+
+    expect(loaded[1].common.settings.notifications.sound).toBe(true);
+    expect(loaded[1].common.settings.chatContextMenuHintWasShown).toBe(true);
+  });
+
+  test('the first slot left empty: the settings kept for all accounts are not an older version\'s', async() => {
+    // * the first account was logged out and nobody moved into its slot: Web A had signed the second out before
+    storage.values.account2 = {dcId: 2, dc2_auth_key: AUTH_KEY, userId: '20'};
+    states[2] = {userId: 20, authState: {_: 'authStateSignedIn'}, updates: {pts: 200}};
+    // * whether there is a passcode is kept there: read as the defaults, it would be written back turned off
+    common.settings = {
+      ...SETTINGS_INIT,
+      passcode: {...SETTINGS_INIT.passcode, enabled: true, autoLockTimeoutMins: 1},
+      chatContextMenuHintWasShown: true
+    };
+
+    const loaded = await load();
+
+    expect(loaded[1].userId).toBeUndefined();
+    expect(loaded[2].userId).toBe(20);
+    for(const accountNumber of [1, 2] as const) {
+      expect(loaded[accountNumber].common.settings.passcode).toMatchObject({enabled: true, autoLockTimeoutMins: 1});
+      expect(loaded[accountNumber].common.settings.chatContextMenuHintWasShown).toBe(true);
+    }
   });
 
   test('an account kept only the old way keeps its DC', async() => {
@@ -124,6 +157,54 @@ describe('loading the accounts after Web A', () => {
 
     expect(loaded[1].userId).toBe(77);
     expect(storage.values.account1).toMatchObject({dcId: 4, userId: '77', dc4_auth_key: AUTH_KEY});
+  });
+
+  test('the old way\'s keys go into the first slot only if it is empty as they are written, or the first account is the slot\'s', async() => {
+    storage.values.user_auth = {dcID: 2, id: '1'};
+    storage.values.dc2_auth_key = AUTH_KEY;
+    const WEB_A_ACCOUNT = {dcId: 2, dc2_auth_key: 'cd'.repeat(256), userId: '30'};
+    // * Web A signs in to the slot once this tab has found it empty
+    const get = storage.get.getMockImplementation();
+    storage.get.mockImplementation(async(key) => {
+      if(key === 'user_auth') storage.values.account1 ??= WEB_A_ACCOUNT;
+      return get(key);
+    });
+
+    let loaded: Awaited<ReturnType<typeof load>>;
+    try {
+      loaded = await load();
+    } finally {
+      storage.get.mockImplementation(get);
+    }
+
+    expect(storage.values.account1).toMatchObject(WEB_A_ACCOUNT);
+    expect(loaded[1].userId, 'and the first account is the one in it, not the one of the old way').toBe(30);
+  });
+
+  test('the first slot filled meanwhile with the account of the old way (by another tab) keeps the state of the old way', async() => {
+    storage.values.user_auth = {dcID: 2, id: '1'};
+    storage.values.dc2_auth_key = AUTH_KEY;
+    states.old = {
+      authState: {_: 'authStateSignedIn'},
+      settings: {...SETTINGS_INIT, notifications: {...SETTINGS_INIT.notifications, sound: true}}
+    };
+    // * another tab of the site moves the same account into the slot once this one has found it empty, and has not handed
+    // * its worker the state yet: the slot's store has nothing of it
+    const get = storage.get.getMockImplementation();
+    storage.get.mockImplementation(async(key) => {
+      if(key === 'user_auth') storage.values.account1 ??= {dcId: 2, dc2_auth_key: AUTH_KEY, userId: '1'};
+      return get(key);
+    });
+
+    let loaded: Awaited<ReturnType<typeof load>>;
+    try {
+      loaded = await load();
+    } finally {
+      storage.get.mockImplementation(get);
+    }
+
+    expect(loaded[1].userId).toBe(1);
+    expect(loaded[1].common.settings.notifications.sound).toBe(true);
   });
 });
 
@@ -181,5 +262,30 @@ describe('the copy of the first account\'s keys kept for Web A, with the passcod
     await load();
 
     expect(storage.values).toMatchObject(COPY);
+  });
+});
+
+// * An update from a version before accounts had slots does not bring the old database's users, chats and dialogs to
+// * the first account's (they were cleared before they could be), but it brought the state that counts the chat list
+// * as loaded: the list stayed empty
+describe('an update from before the accounts\' slots', () => {
+  test('loads the chat list anew, and keeps the rest of the state', async() => {
+    storage.values.user_auth = {dcID: 2, id: '1'};
+    storage.values.dc2_auth_key = AUTH_KEY;
+    // * the key the state was kept with: nothing is reset for another user
+    storage.values.auth_key_fingerprint = getAuthKeyFingerprint(AUTH_KEY);
+    states.old = {
+      authState: {_: 'authStateSignedIn'},
+      build: 530,
+      allDialogsLoaded: {0: true, 1: true},
+      updates: {pts: 100}
+    };
+
+    const loaded = await load();
+
+    expect(loaded[1].resetStorages.get('dialogs')).toEqual([]);
+    expect(loaded[1].state.allDialogsLoaded).toEqual(STATE_INIT.allDialogsLoaded);
+    expect(loaded[1].pushedKeys.has('allDialogsLoaded')).toBe(true);
+    expect(loaded[1].state.updates).toEqual({pts: 100});
   });
 });

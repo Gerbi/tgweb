@@ -175,6 +175,29 @@
   }
 }
 
+@include respond-to(handhelds) {
+  // * the bubble of a message as wide as a message gets (`RichMessageBubbleLayout.fullWidth`)
+  :global(.bubbles-inner .bubble.is-rich-full-width:not(.is-sponsored)) {
+    width: 100%;
+
+    &:not(:global(.with-beside-button)) {
+      --message-handhelds-margin: 0px;
+    }
+
+    > :global(.bubble-content-wrapper) {
+      // Let flex sizing subtract any avatar margin from the available width.
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    // * the selection's checkbox moves an incoming message aside (`_chat.scss`, `.is-selecting.forwards`): it gives up
+    // * as much of its width meanwhile rather than going past the screen's edge
+    :global(.bubbles.is-selecting.forwards) &:global(.is-in:not(.selection-group-incompatible)) > :global(.bubble-content-wrapper) {
+      margin-inline-end: 2.5rem;
+    }
+  }
+}
+
 .RichMessageMore {
   align-self: flex-start;
   border: 0;
@@ -902,6 +925,20 @@
     --table-font-size: .875em;
   }
 
+  .RichMessage & {
+    > :global(.no-scrollbar) {
+      overscroll-behavior-x: contain;
+    }
+
+    @include respond-to(handhelds) {
+      --table-cell-min-width: calc(7rem * var(--iv-scale));
+
+      &.TableCompact {
+        --table-cell-min-width: calc(6rem * var(--iv-scale));
+      }
+    }
+  }
+
   &Name {
     color: var(--primary-text-color);
     @include rounded-font-size(.875em);
@@ -1070,9 +1107,12 @@
     cursor: inherit;
   }
 
-  // an inline button sits in the line of the text as one piece
+  // an inline button sits in the line of the text as one piece. Its label's pieces (each styled part, an emoji, an
+  // empty anchor) go on to the next line where the line ends, as the words of a text do: kept on one, they run out of
+  // the message, where it cuts them off, or squeeze each into a column of letters
   &Inline {
     display: inline-flex;
+    flex-wrap: wrap;
     gap: calc(.125rem * var(--iv-scale));
     min-height: calc(1.125rem * var(--iv-scale));
     padding: 0 calc(.375rem * var(--iv-scale));
@@ -1261,7 +1301,9 @@
   position: relative;
 
   .Media {
-    max-height: var(--max-height, 400px);
+    // the height its block gives the map, and no more than any other media's: a sender's `h` alone made a bubble as
+    // tall as the browser lays out, and the messages after it out of reach. The map's frame is its link, not this box
+    max-height: min(var(--max-height, 400px), var(--iv-media-max-height));
   }
 
   :global(.media-photo) {
