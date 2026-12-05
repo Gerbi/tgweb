@@ -169,9 +169,10 @@ export function countPaintedPixels(canvas: Locator) {
  * Polled with short synchronous evaluates, for the reason `openStory` gives.
  *
  * `leaveHiding`: done as soon as no popup is active, without sitting out the hide — for a caller that
- * goes on to measure the next popup rather than this one's teardown.
+ * goes on to measure the next popup rather than this one's teardown. `popupsIn`: the window the popups stand in, when
+ * the client is not in the page's own (a Document PiP window).
  */
-export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {timeout = 10_000, leaveHiding = false} = {}) {
+export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {timeout = 10_000, leaveHiding = false, popupsIn = page} = {}) {
   await page.evaluate(() => window.popupSandbox.closePopups());
   if(story.surface) {
     await page.waitForTimeout(400);
@@ -179,7 +180,7 @@ export async function closeStory(page: Page, story: Pick<Story, 'surface'>, {tim
   }
 
   const deadline = Date.now() + timeout;
-  while(await page.evaluate((selector) => !!document.querySelector(selector), leaveHiding ? '.popup.active' : '.popup')) {
+  while(await popupsIn.evaluate((selector) => !!document.querySelector(selector), leaveHiding ? '.popup.active' : '.popup')) {
     if(Date.now() > deadline) return false;
     await page.waitForTimeout(20);
   }
@@ -206,6 +207,33 @@ export async function openMediaEditor(page: Page, story = 'newMedia') {
   return editor;
 }
 
+export type SentGroup = {stars: number, files: {name: string, size: number, type: string, isMedia: boolean, spoiler: boolean}[]};
+
+/**
+ * The `appMessagesManager.sendGrouped` calls made since the sandbox's calls were last cleared, once there are `count`
+ * of them (without it, those made so far): what each sends, read in the page, since a File comes out of it as `{}`
+ */
+export async function getSentGroups(page: Page, count?: number): Promise<SentGroup[]> {
+  const getCalls = () => page.evaluate(() => window.popupSandbox.calls()
+  .filter(({manager, method}) => manager === 'appMessagesManager' && method === 'sendGrouped')
+  .map(({args: [options]}: {args: any[]}): SentGroup => ({
+    stars: options.stars,
+    files: options.sendFileDetails.map((details: any) => ({
+      name: details.file?.name,
+      size: details.file?.size,
+      type: details.file?.type,
+      // * what the file goes as: the album's, unless it has its own
+      isMedia: 'isMedia' in details ? details.isMedia : options.isMedia,
+      spoiler: !!details.spoiler
+    }))
+  })));
+  if(count !== undefined) {
+    await expect.poll(async() => (await getCalls()).length).toBe(count);
+  }
+
+  return getCalls();
+}
+
 /** A computed colour, `color(srgb r g b / a)` or `rgba(…)` → [r, g, b, a] in 0…1 */
 export function parseColor(value: string) {
   const srgb = value.match(/color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)/);
@@ -216,10 +244,10 @@ export function parseColor(value: string) {
 
 // * interface animations off; the body's classes tell the stylesheet so (the sandbox runs no `appImManager` to put them on)
 export function turnAnimationsOff(page: Page) {
-  return page.evaluate(() => {
+  return page.evaluate(async() => {
     (window as any).liteMode.isAvailable = () => false;
-    document.body.classList.remove('animation-level-1', 'animation-level-2');
-    document.body.classList.add('animation-level-0');
+    const {default: applyAnimationLevelClasses} = await window.e2eImport('/src/helpers/dom/applyAnimationLevelClasses.ts');
+    applyAnimationLevelClasses(0);
   });
 }
 

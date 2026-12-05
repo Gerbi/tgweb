@@ -9,7 +9,7 @@ import type {TonConnectManifestInfo} from '@lib/wallet/tonConnect';
 import type {WalletRates, WalletStatus} from '@appManagers/appWalletManager';
 import PopupElement, {createPopup} from '@components/popups/indexTsx';
 import MediaHeader from '@components/mediaHeader';
-import WalletCardView, {formatWalletBalanceFiat} from '@components/wallet/card';
+import WalletCardView from '@components/wallet/card';
 import {readCurrency} from '@components/wallet/store';
 import {PopupCloser, TonConnectAppIcon, TonConnectText} from '@components/wallet/tonConnect/parts';
 import getPeerTitle from '@components/wrappers/getPeerTitle';
@@ -104,7 +104,6 @@ export default function showTonConnectConnectPopup(options: TonConnectConnectPop
                 <div class={styles.card}>
                   <WalletCardView
                     balance={balance}
-                    fiat={() => fiatPerGram() ? formatWalletBalanceFiat(balance(), fiatPerGram(), currency) : ''}
                     fiatPerGram={fiatPerGram}
                     currency={() => currency}
                     name={name}

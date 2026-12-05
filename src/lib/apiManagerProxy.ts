@@ -60,6 +60,7 @@ import {NOTIFICATION_BADGE_PATH} from '@config/notifications';
 import {createAppURLForAccount} from '@lib/accounts/createAppURLForAccount';
 import {setAppSettingsSilent} from '@stores/appSettings';
 import {batch} from 'solid-js';
+import {reconcile} from 'solid-js/store';
 import createNotificationImage from '@helpers/createNotificationImage';
 import EncryptionKeyStore, {importEncryptionKey} from '@lib/passcode/keyStore';
 import DeferredIsUsingPasscode from '@lib/passcode/deferredIsUsingPasscode';
@@ -188,10 +189,21 @@ const SERVICE_WORKER_SCOPE = './';
 const WORKER_ANSWER_TIMEOUT = 15e3;
 const WORKER_SILENT_KEY = 'tweb-worker-silent';
 
+/**
+ * A setting as the worker has changed it, into what the tab shows: as the worker has it - what it no longer has of an
+ * object goes from the tab too, which would keep it if the object were merged into what it had
+ */
+function applySettingsUpdate({key, settings}: BroadcastEvents['settings_updated']) {
+  const path = splitDeepPath(key).slice(1);
+  setAppSettingsSilent(...path, reconcile(getDeepProperty(settings, path)));
+}
+
 class ApiManagerProxy extends MTProtoMessagePort {
   // private worker: /* Window */Worker;
   // private sockets: Map<number, Socket> = new Map();
   private mirrors: Mirrors;
+  // * the settings changed before this tab's own read of them is in (`loadAllStates`), which is older: taken after it
+  private settingsUpdatesBeforeLoad: BroadcastEvents['settings_updated'][] = [];
 
   public newVersion: string;
   public oldVersion: string;
@@ -694,7 +706,7 @@ class ApiManagerProxy extends MTProtoMessagePort {
       rootScope.managers.networkerFactory.forceReconnectTimeout();
     });
 
-    rootScope.addEventListener('logging_out', ({accountNumber, migrateTo}) => {
+    rootScope.addEventListener('logging_out', (loggedOut) => {
       // * to where the sign-out says, not where the worker closing as told (`workerClosing`) would have it
       this.startingAgainForSite = true;
       // const toClear: CacheStorageDbName[] = ['cachedFiles', 'cachedStreamChunks'];
@@ -709,13 +721,16 @@ class ApiManagerProxy extends MTProtoMessagePort {
         this.invokeVoid('terminate', undefined), // * terminate mtproto worker
         this.serviceWorkerRegistration?.unregister().catch(noop) // * release storages
       ]).finally(() => {
-        this.onLoggedOut(accountNumber, migrateTo);
+        this.onLoggedOut(loggedOut);
       });
     });
 
-    rootScope.addEventListener('settings_updated', ({key, settings}) => {
-      const path = splitDeepPath(key).slice(1);
-      setAppSettingsSilent(...path, getDeepProperty(settings, path));
+    rootScope.addEventListener('settings_updated', (update) => {
+      if(this.settingsUpdatesBeforeLoad) {
+        this.settingsUpdatesBeforeLoad.push(update);
+      } else {
+        applySettingsUpdate(update);
+      }
     });
 
     rootScope.addEventListener('toggle_using_passcode', (value) => {
@@ -753,17 +768,14 @@ class ApiManagerProxy extends MTProtoMessagePort {
     });
   }
 
-  private onLoggedOut(
-    accountNumber?: ActiveAccountNumber,
-    migrateTo?: ActiveAccountNumber
-  ) {
+  private onLoggedOut({accountNumber, migrateTo, slotsStay}: BroadcastEvents['logging_out']) {
     let url = new URL(location.href);
 
     const currentAccount = getCurrentAccount();
     if(!accountNumber) {
       url.hash = '';
       url.search = '';
-    } else if(currentAccount > accountNumber) {
+    } else if(currentAccount > accountNumber && !slotsStay) {
       const newAccountNumber = currentAccount - 1;
       url = createAppURLForAccount(newAccountNumber as ActiveAccountNumber, undefined, true);
     } else if(currentAccount === accountNumber) {
@@ -1246,6 +1258,8 @@ class ApiManagerProxy extends MTProtoMessagePort {
     this.mirrors['state'] = stateForThisAccount.state;
     setAppStateSilent(stateForThisAccount.state);
     setAppSettingsSilent(stateForThisAccount.common.settings);
+    this.settingsUpdatesBeforeLoad.forEach(applySettingsUpdate);
+    this.settingsUpdatesBeforeLoad = undefined;
 
     return loadedStates;
   }

@@ -177,7 +177,8 @@ export type BroadcastEvents = {
   'connection_status_change': ConnectionStatusChange,
   // * the server's clock less this device's, in seconds, once it changes
   'server_time_offset': number,
-  'settings_updated': {key: string, value: any, settings: StateSettings},
+  // * `writtenElsewhere`: as another thread of the site wrote it, with what follows from it
+  'settings_updated': {key: string, value: any, settings: StateSettings, writtenElsewhere?: boolean},
   'draft_updated': {peerId: PeerId, threadId?: number, monoforumThreadId?: PeerId, draft: MyDraftMessage | undefined, force?: boolean},
 
   'background_change': void,
@@ -235,7 +236,8 @@ export type BroadcastEvents = {
 
   'service_notification': Update.updateServiceNotification,
 
-  'logging_out': {accountNumber?: ActiveAccountNumber, migrateTo?: ActiveAccountNumber},
+  // * `slotsStay`: the account had left its slot already (Web A put another one there), and no slot moved
+  'logging_out': {accountNumber?: ActiveAccountNumber, migrateTo?: ActiveAccountNumber, slotsStay?: boolean},
 
   'payment_sent': {peerId: PeerId, mid: number, receiptMessage: Message.messageService},
 

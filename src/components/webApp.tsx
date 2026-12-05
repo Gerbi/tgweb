@@ -12,7 +12,8 @@ import {AppManagers} from '@lib/managers';
 import getAttachMenuBotIcon from '@appManagers/utils/attachMenuBots/getAttachMenuBotIcon';
 import I18n from '@lib/langPack';
 import Modes from '@config/modes';
-import wrapEmojiText, {EmojiTextTsx} from '@lib/richTextProcessor/wrapEmojiText';
+import {EmojiTextTsx} from '@lib/richTextProcessor/wrapEmojiText';
+import wrapEmojiTextSpan from '@lib/richTextProcessor/wrapEmojiTextSpan';
 import rootScope from '@lib/rootScope';
 import {TelegramWebViewEventMap, AnyFunction, TelegramWebViewSendEventMap} from '@types';
 import ButtonTsx from '@components/buttonTsx';
@@ -69,7 +70,16 @@ const SANDBOX_ATTRIBUTES = [
   'allow-pointer-lock'
 ].join(' ');
 
-const DEVICEMOTION_TIMEOUT = 500;
+export const DEVICEMOTION_TIMEOUT = 500;
+
+// * how often a motion sensor's readings go to a mini app that did not say (web_app_start_gyroscope's refresh_rate)
+const MOTION_REFRESH_RATE = 1000;
+type MotionSensorName = 'gyroscope' | 'accelerometer';
+type MotionReading = TelegramWebViewSendEventMap['gyroscope_changed'];
+// * how often a sensor is read, from the rate a mini app asks for
+const sensorPeriod = (refreshRate: number) => clamp(refreshRate, 20, 1000);
+const idleMotionSensor = () => ({freqMs: -1, lastEvent: 0, pending: false});
+
 // * a Mini App's calls of its bot's methods past this many unanswered wait in the tab:
 // * at once they would all go to the worker every tab and account shares
 const MAX_CUSTOM_METHODS_IN_FLIGHT = 128;
@@ -102,6 +112,8 @@ export type WebAppLaunchOptions = {
   attachMenuBot?: AttachMenuBot,
   cacheKey?: string,
   onClose?: () => void,
+  // * closed before its page is gone: a close on its way, or of the page
+  onClosing?: () => void,
   joinChat?: {
     queryIds: Long[]
   }
@@ -127,6 +139,11 @@ export function getWebAppCacheKey(options: Partial<RequestWebViewOptions>, joinC
     parts.push('peer', options.peerId, options.threadId);
   }
 
+  if(options.app) {
+    // * a named app (t.me/bot/app): another one of the same bot, asked for with the same start, is another app
+    parts.push('app', options.app.id);
+  }
+
   if(joinChatQueryId !== undefined) {
     parts.push('join', joinChatQueryId);
   }
@@ -149,10 +166,15 @@ export default class WebApp {
   private reloadTimeout: number;
   private isDataSent: boolean;
   private iconElement: HTMLElement | SVGElement;
+  // * the frame's name for a screen reader, given to each frame made for the app (a reload makes a new one)
+  private frameLabel: string;
   private listenerSetter: ListenerSetter;
   private destroyed: boolean;
   private joinChat: WebAppLaunchOptions['joinChat'];
   private joinChatDecisionHandled: boolean;
+  // * the payment forms this app's page asked for: one asked for again while it is being opened is the same form, and
+  // * the page is told of its end once. A page reloaded into a new frame asks anew
+  private invoicesAsked: WeakSet<Promise<unknown>>;
   // private mainButtonText: HTMLElement;
 
   public header: HTMLElement;
@@ -693,7 +715,7 @@ export default class WebApp {
     this.telegramWebView?.destroy();
     this.listenerSetter.removeAll();
     clearTimeout(this.reloadTimeout);
-    clearTimeout(this._deviceMotionTimeoutId);
+    Object.values(this.motionSensors).forEach(({timeoutId}) => clearTimeout(timeoutId));
     clearTimeout(this._deviceOrientationTimeoutId);
     // * removed as they were added, in the capture phase: a listener removed without it stays
     window.removeEventListener('devicemotion', this.handleDeviceMotion, true);
@@ -949,7 +971,14 @@ export default class WebApp {
         botId: this.webViewOptions.botId.toPeerId(),
         onFinish: async(result) => {
           this._requestLocationPopup = false;
-          await this.managers.appBotsManager.writeBotInternalStorage(this.webViewOptions.botId, 'locationPermission', String(result));
+          // * the answer is for this request whether or not it is remembered - in the account it was asked in, while the tab
+          // * is in it
+          try {
+            await this.managers.appBotsManager.writeBotInternalStorage(this.webViewOptions.botId, 'locationPermission', String(result));
+          } catch(err) {
+            if((err as ApiError)?.type === 'MIDDLEWARE') return;
+          }
+
           if(result) {
             sendLocation();
           } else {
@@ -967,54 +996,36 @@ export default class WebApp {
     }
   }
 
-  protected _gyroscopeFreqMs = -1;
-  protected _gyroscopeLastEvent = 0;
-  protected _accelerometerFreqMs = -1;
-  protected _accelerometerLastEvent = 0;
-  protected _deviceMotionTimeoutId: number | null = null;
-  protected handleDeviceMotion = (event: DeviceMotionEvent) => {
-    if(this._deviceMotionTimeoutId !== null) {
-      clearTimeout(this._deviceMotionTimeoutId);
-      this._deviceMotionTimeoutId = null;
+  // * the motion sensors a mini app reads (devicemotion), each on its own: pending from its start until its first whole
+  // * reading, which says it started. A sample may come before every sensor has given one (Firefox), and a device
+  // * without the sensor gives none (DeviceMotionEvent's rotationRate / acceleration are null). One with no whole
+  // * reading in time is told it failed (UNSUPPORTED) and is still read: a hidden tab gets no events, and a reading
+  // * that comes later starts it after all
+  protected motionSensors: Record<MotionSensorName, ReturnType<typeof idleMotionSensor> & {timeoutId?: number}> = {
+    gyroscope: idleMotionSensor(),
+    accelerometer: idleMotionSensor()
+  };
+  protected handleDeviceMotion = ({rotationRate: r, acceleration: a}: DeviceMotionEvent) => {
+    this.onMotionReading('gyroscope', r && r.alpha !== null && r.beta !== null && r.gamma !== null ? {x: r.alpha, y: r.beta, z: r.gamma} : undefined);
+    this.onMotionReading('accelerometer', a && a.x !== null && a.y !== null && a.z !== null ? {x: a.x, y: a.y, z: a.z} : undefined);
+  };
 
-      if(this._gyroscopeFreqMs !== -1) {
-        if(event.rotationRate.alpha !== null && event.rotationRate.beta !== null && event.rotationRate.gamma !== null) {
-          this.telegramWebView.dispatchWebViewEvent('gyroscope_started', undefined);
-        } else {
-          this.telegramWebView.dispatchWebViewEvent('gyroscope_failed', {error: 'UNSUPPORTED'});
-          return;
-        }
-      }
-
-      if(this._accelerometerFreqMs !== -1) {
-        if(event.acceleration.x !== null && event.acceleration.y !== null && event.acceleration.z !== null) {
-          this.telegramWebView.dispatchWebViewEvent('accelerometer_started', undefined);
-        } else {
-          this.telegramWebView.dispatchWebViewEvent('accelerometer_failed', {error: 'UNSUPPORTED'});
-          return;
-        }
-      }
+  protected onMotionReading(name: MotionSensorName, reading: MotionReading) {
+    const sensor = this.motionSensors[name];
+    if(sensor.freqMs === -1 || !reading) {
+      return;
     }
 
-    const shouldEmitGyroscope = this._gyroscopeFreqMs !== -1 && performance.now() - this._gyroscopeLastEvent > this._gyroscopeFreqMs;
-    const shouldEmitAccelerometer = this._accelerometerFreqMs !== -1 && performance.now() - this._accelerometerLastEvent > this._accelerometerFreqMs;
-
-    if(shouldEmitGyroscope) {
-      this._gyroscopeLastEvent = performance.now();
-      this.telegramWebView.dispatchWebViewEvent('gyroscope_changed', {
-        x: event.rotationRate.alpha,
-        y: event.rotationRate.beta,
-        z: event.rotationRate.gamma
-      });
+    if(sensor.pending) {
+      sensor.pending = false;
+      clearTimeout(sensor.timeoutId);
+      this.telegramWebView.dispatchWebViewEvent(`${name}_started`, undefined);
     }
 
-    if(shouldEmitAccelerometer) {
-      this._accelerometerLastEvent = performance.now();
-      this.telegramWebView.dispatchWebViewEvent('accelerometer_changed', {
-        x: event.acceleration.x,
-        y: event.acceleration.y,
-        z: event.acceleration.z
-      });
+    const now = performance.now();
+    if(now - sensor.lastEvent > sensor.freqMs) {
+      sensor.lastEvent = now;
+      this.telegramWebView.dispatchWebViewEvent(`${name}_changed`, reading);
     }
   }
 
@@ -1047,21 +1058,38 @@ export default class WebApp {
     });
   }
 
-  protected setupDeviceMotion() {
+  // * a sensor that has not started in time is told it failed
+  protected failSensorLater(name: MotionSensorName | 'device_orientation') {
+    return window.setTimeout(() => {
+      this.telegramWebView.dispatchWebViewEvent(`${name}_failed`, {error: 'UNSUPPORTED'});
+    }, DEVICEMOTION_TIMEOUT);
+  }
+
+  // * a sensor started (at the rate asked for, else the default one) or stopped: only its own state and its time to
+  // * answer change
+  protected startMotionSensor(name: MotionSensorName, refreshRate?: number) {
+    const sensor = this.motionSensors[name];
+    clearTimeout(sensor.timeoutId);
+    sensor.pending = true;
+    sensor.freqMs = sensorPeriod(refreshRate ?? MOTION_REFRESH_RATE);
+    sensor.timeoutId = this.failSensorLater(name);
+    this.listenToMotion();
+  }
+
+  protected stopMotionSensor(name: MotionSensorName) {
+    const sensor = this.motionSensors[name];
+    clearTimeout(sensor.timeoutId);
+    sensor.pending = false;
+    sensor.freqMs = -1;
+    this.listenToMotion();
+    this.telegramWebView.dispatchWebViewEvent(`${name}_stopped`, undefined);
+  }
+
+  // * devicemotion is listened to while a sensor reads it
+  protected listenToMotion() {
     window.removeEventListener('devicemotion', this.handleDeviceMotion, true);
-    clearTimeout(this._deviceMotionTimeoutId);
-
-    if(this._gyroscopeFreqMs !== -1 || this._accelerometerFreqMs !== -1) {
+    if(Object.values(this.motionSensors).some(({freqMs}) => freqMs !== -1)) {
       window.addEventListener('devicemotion', this.handleDeviceMotion, true);
-
-      this._deviceMotionTimeoutId = window.setTimeout(() => {
-        if(this._gyroscopeFreqMs !== -1) {
-          this.telegramWebView.dispatchWebViewEvent('gyroscope_failed', {error: 'UNSUPPORTED'});
-        }
-        if(this._accelerometerFreqMs !== -1) {
-          this.telegramWebView.dispatchWebViewEvent('accelerometer_failed', {error: 'UNSUPPORTED'});
-        }
-      }, DEVICEMOTION_TIMEOUT);
     }
   }
 
@@ -1146,6 +1174,7 @@ export default class WebApp {
   }
 
   protected createWebView() {
+    this.invoicesAsked = new WeakSet();
     const telegramWebView = this.telegramWebView = new TelegramWebView({
       url: this.getWebViewUrl(this.webViewResultUrl.url), // fixme
       origin: this.getSameOrigin(),
@@ -1153,6 +1182,9 @@ export default class WebApp {
       allow: 'camera; microphone; geolocation; accelerometer; gyroscope; magnetometer; device-orientation; clipboard-write;',
       onLoad: () => this.showWebViewContent()
     });
+    if(this.frameLabel) {
+      telegramWebView.iframe.title = this.frameLabel;
+    }
 
     this.hideWebViewContent();
     telegramWebView.iframe.allowFullscreen = true;
@@ -1252,7 +1284,13 @@ export default class WebApp {
           telegramWebView.dispatchWebViewEvent('invoice_closed', {slug, status});
         };
 
-        hotReloadGuard.internalLinkProcessor.processInvoiceLink(link).then((popupPayment) => {
+        const opening = hotReloadGuard.internalLinkProcessor.processInvoiceLink(link);
+        if(this.invoicesAsked.has(opening)) {
+          return;
+        }
+
+        this.invoicesAsked.add(opening);
+        opening.then((popupPayment) => {
           popupPayment.addEventListener('finish', onInvoiceClosed);
         }, () => { // * an invoice that does not open (a bad slug, a form the server refuses) is a failed one, as in tdesktop
           onInvoiceClosed('failed');
@@ -1380,33 +1418,17 @@ export default class WebApp {
         this.footer.style.setProperty('--border-color', rgbaToHexa(borderColor));
       },
       // we can't use w3c sensors reliably with iframes unfortunately: https://w3c.github.io/sensors/#focused-area :c
-      web_app_start_accelerometer: (data) => {
-        this._accelerometerFreqMs = clamp(data.refresh_rate, 20, 1000);
-        this.setupDeviceMotion();
-      },
-      web_app_stop_accelerometer: () => {
-        this._accelerometerFreqMs = -1;
-        this.setupDeviceMotion();
-        this.telegramWebView.dispatchWebViewEvent('accelerometer_stopped', undefined);
-      },
-      web_app_start_gyroscope: (data) => {
-        this._gyroscopeFreqMs = clamp(data.refresh_rate, 20, 1000);
-        this.setupDeviceMotion();
-      },
-      web_app_stop_gyroscope: () => {
-        this._gyroscopeFreqMs = -1;
-        this.setupDeviceMotion();
-        this.telegramWebView.dispatchWebViewEvent('gyroscope_stopped', undefined);
-      },
+      web_app_start_accelerometer: (data) => this.startMotionSensor('accelerometer', data?.refresh_rate),
+      web_app_stop_accelerometer: () => this.stopMotionSensor('accelerometer'),
+      web_app_start_gyroscope: (data) => this.startMotionSensor('gyroscope', data?.refresh_rate),
+      web_app_stop_gyroscope: () => this.stopMotionSensor('gyroscope'),
       web_app_start_device_orientation: (data) => {
-        this._deviceOrientationFreqMs = clamp(data.refresh_rate, 20, 1000);
+        this._deviceOrientationFreqMs = sensorPeriod(data.refresh_rate);
         this._deviceOrientationAbsolute = data.need_absolute && !IS_SAFARI;
         const eventName = this._deviceOrientationAbsolute ? 'deviceorientationabsolute' : 'deviceorientation';
         window.addEventListener(eventName, this.handleDeviceOrientation, true);
 
-        this._deviceOrientationTimeoutId = window.setTimeout(() => {
-          this.telegramWebView.dispatchWebViewEvent('device_orientation_failed', {error: 'UNSUPPORTED'});
-        }, DEVICEMOTION_TIMEOUT);
+        this._deviceOrientationTimeoutId = this.failSensorLater('device_orientation');
       },
       web_app_stop_device_orientation: () => {
         this._deviceOrientationFreqMs = -1;
@@ -1445,7 +1467,13 @@ export default class WebApp {
         this.telegramWebView.dispatchWebViewEvent('device_storage_key_received', {req_id, value: value ?? null});
       },
       web_app_device_storage_clear: async({req_id}) => {
-        await this.managers.appBotsManager.clearBotDeviceStorage(this.webViewOptions.botId);
+        try {
+          await this.managers.appBotsManager.clearBotDeviceStorage(this.webViewOptions.botId);
+        } catch(err) {
+          this.telegramWebView.dispatchWebViewEvent('device_storage_failed', {req_id, error: 'UNKNOWN_ERROR'});
+          return;
+        }
+
         this.telegramWebView.dispatchWebViewEvent('device_storage_cleared', {req_id});
       },
       web_app_request_fullscreen: () => {
@@ -1536,16 +1564,22 @@ export default class WebApp {
   }
 
   public async getTitle(plain: true): Promise<string>;
-  public async getTitle(plain: false): Promise<HTMLElement | DocumentFragment>;
-  public async getTitle(plain: boolean): Promise<string | HTMLElement | DocumentFragment> {
-    if(!this.attachMenuBot) {
-      const peerId = this.getPeerId();
-      if(plain) return getPeerTitle({peerId, plainText: true});
-      else return wrapPeerTitle({peerId});
-    } else {
-      if(plain) return this.attachMenuBot.short_name;
-      else return wrapEmojiText(this.attachMenuBot.short_name);
+  public async getTitle(plain: false): Promise<HTMLElement>;
+  public async getTitle(plain: boolean): Promise<string | HTMLElement> {
+    // * a named app (t.me/bot/app) by its own name, as tdesktop titles it (WebViewInstance::requestApp; one with none,
+    // * by its bot's), an app of the attachment menu by its name there, any other by its bot's
+    const {app} = this.webViewOptions;
+    const title = app?._ === 'botApp' ? app.title : this.attachMenuBot?.short_name;
+    if(title) {
+      if(plain) {
+        return title;
+      }
+
+      return wrapEmojiTextSpan(title); // * in a direction of its own, as a peer's title is
     }
+
+    const peerId = this.getPeerId();
+    return plain ? getPeerTitle({peerId, plainText: true}) : wrapPeerTitle({peerId});
   }
 
   private isOnScreen() {
@@ -1565,14 +1599,21 @@ export default class WebApp {
     this.telegramWebView?.dispatchWebViewEvent('visibility_changed', {is_visible: visible});
   }
 
-  public async init(mountCallback: () => MaybePromise<void>) {
+  public async init(mountCallback: () => MaybePromise<void>, plainTitle?: string) {
     const managers = bindManagersToSession(this.managers);
-    if(!this.attachMenuBot || !IS_WEB_APP_BROWSER_SUPPORTED) {
-      const title = await this.getTitle(false);
-      if(this.destroyed) {
-        return;
-      }
+    // * the frame's label is the title as text: an emoji drawn as a picture is none of the header's text. An opener that
+    // * has it already (the tab of the app's page) hands it over
+    const [title, label] = await Promise.all([
+      (!this.attachMenuBot || !IS_WEB_APP_BROWSER_SUPPORTED) && this.getTitle(false),
+      plainTitle ?? this.getTitle(true)
+    ]);
+    if(this.destroyed) {
+      return;
+    }
 
+    this.frameLabel = label;
+
+    if(title) {
       this.title.append(title);
     }
 
@@ -1630,7 +1671,6 @@ export default class WebApp {
     }
 
     const telegramWebView = this.createWebView();
-    telegramWebView.iframe.title = this.title.textContent;
 
     this.setBodyColor(bodyColorFromSettings ? rgbIntToHex(bodyColorFromSettings) : this.getThemeParams().bg_color);
     this.setHeaderColor(headerColorFromSettings ? {color: rgbIntToHex(headerColorFromSettings)} : {color_key: 'bg_color'});

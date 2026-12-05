@@ -27,7 +27,12 @@ import type {Message, WalletTransaction} from '@layer';
 import type {WalletPendingTransfer} from '@components/wallet/store';
 import type {WalletTransactionLive} from '@components/wallet/transactionPopup';
 import type {ShowWalletPopupOptions} from '@components/wallet';
+import type {WalletProfileCardOptions} from '@components/wallet/profileCardPopup';
 import {createSignal} from 'solid-js';
+import Button from '@components/button';
+import Modes from '@config/modes';
+import rootScope from '@lib/rootScope';
+import {bindManagersToSession} from '@lib/accounts/bindManagersToAccount';
 
 /** Lays `values` over `target`'s own properties; the returned call puts back what was there. */
 function overlay<T extends object>(target: T, values: Partial<T>) {
@@ -165,7 +170,71 @@ async function showWalletAmount(ctx: PopupStoryContext, options: {address?: bool
   }});
 }
 
+/**
+ * A profile's public balance card, flying out of a stand-in for the profile's Balance pill; a click on the stand-in
+ * opens it again. Without a card, one's own: the wallet's status, as the profile reads it
+ */
+async function openWalletProfileCard(peerId: PeerId, card?: WalletProfileCardOptions['card'], canSend?: boolean) {
+  const managers = bindManagersToSession(rootScope.managers);
+  const [{default: showWalletProfileCard}, {formatGramsBalance}] = await Promise.all([
+    import('@components/wallet/profileCardPopup'),
+    import('@components/wallet/format')
+  ]);
+  card ??= (await managers.appWalletManager.getStatus()).state;
+  const source = Button('btn-primary btn-color-primary', {asDiv: !Modes.a11y});
+  source.dataset.walletProfileCardSource = '';
+  // * its label lifts out of it as the card comes out, as the pill's does
+  const label = document.createElement('span');
+  label.dataset.walletProfileCardLabel = '';
+  // * a transform moves no inline box
+  label.style.display = 'inline-block';
+  label.textContent = formatGramsBalance(card.balance);
+  source.append(label);
+  // * by the window's right edge in either direction and narrow: the sandbox's panel stands at its left in both, a third
+  // * of the window and at least 224 px wide, and a pill under it would not be there to fly from
+  Object.assign(source.style, {position: 'fixed', right: '16px', top: '160px', width: '120px', overflow: 'hidden'});
+  document.body.append(source);
+  let popup: ReturnType<typeof showWalletProfileCard>;
+  const open = () => popup = showWalletProfileCard({source, peerId, card, managers, label, canSend});
+  source.addEventListener('click', open);
+  if(Modes.a11y) source.focus();
+  open();
+  return () => {
+    popup?.close();
+    source.removeEventListener('click', open);
+    source.remove();
+  };
+}
+
 defineStories('Wallet', [
+  {
+    id: 'wallet/profileCard',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '1720580000000', address: walletSandboxOtherAddress})
+  },
+  {
+    id: 'wallet/profileCardEmpty',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile, no Grams',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '0', address: walletSandboxOtherAddress})
+  },
+  {
+    id: 'wallet/profileCardNoWallet',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from a profile, the viewer without a wallet',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('private'), {balance: '1720580000000', address: walletSandboxOtherAddress}, false)
+  },
+  {
+    id: 'wallet/profileCardSelf',
+    fixtureOnly: true,
+    title: 'Wallet: balance card from one\'s own profile',
+    managers: walletSandboxManagers(),
+    open: (ctx) => openWalletProfileCard(ctx.peer('self'))
+  },
   {
     // * not a popup: transfer cards the way a chat shows them, two of them settling a moment after opening
     id: 'wallet/chatCards',
